@@ -87,14 +87,15 @@
             </Grid>
         </DataTemplate>
         <DataTemplate x:Key="CatalogCardTemplate">
-            <Grid Width="{Binding Width}" Height="{Binding Height}"
+            <Grid x:Name="CatalogCardRoot" Width="{Binding ShelfFaceWidth}" Height="{Binding Height}"
                   PointerEntered="CatalogCard_PointerEntered"
                   PointerExited="CatalogCard_PointerExited"
                   GotFocus="CatalogCard_GotFocus"
                   LostFocus="CatalogCard_LostFocus"
                   DataContextChanged="CatalogCard_DataContextChanged"
                   Unloaded="CatalogCard_Unloaded">
-                <Border CornerRadius="12" Background="{ThemeResource AppRaisedSurfaceBrush}">
+                <Border x:Name="CompactCardFace" CornerRadius="12" Background="{ThemeResource AppRaisedSurfaceBrush}"
+                        Visibility="{Binding ShelfCompactVisibility}">
                     <Grid>
                         <Grid x:Name="ArtworkViewport">
                             <ContentControl x:Name="ArtworkFallback" Content="Tvivo"
@@ -185,6 +186,84 @@
                                        Foreground="{ThemeResource AppCanvasBrush}"
                                        FontSize="16" FontWeight="Bold" />
                         </Border>
+                    </Grid>
+                </Border>
+                <Border x:Name="ExpandedCardFace" CornerRadius="12" BorderThickness="1"
+                        BorderBrush="{ThemeResource AppLineBrush}" Background="{ThemeResource AppRaisedSurfaceBrush}"
+                        Visibility="{Binding ShelfExpandedVisibility}">
+                    <Grid ColumnSpacing="0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="{Binding ShelfFirstSlotWidth}" />
+                            <ColumnDefinition Width="{Binding ShelfSecondSlotWidth}" />
+                        </Grid.ColumnDefinitions>
+                        <Grid Grid.Column="{Binding ShelfPosterColumn}" Width="{Binding Width}" Height="{Binding Height}"
+                              Visibility="{Binding ShelfPosterVisibility}">
+                            <ContentControl Content="Tvivo" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                                            ContentTemplate="{StaticResource TvivoArtworkPlaceholderTemplate}" />
+                            <Image Stretch="UniformToFill" Opacity="0" Loaded="ArtworkImage_Loaded" Unloaded="ArtworkImage_Unloaded">
+                                <Image.RenderTransform>
+                                    <ScaleTransform x:Name="ExpandedArtworkImageScale" ScaleX="1" ScaleY="1" />
+                                </Image.RenderTransform>
+                            </Image>
+                            <Border VerticalAlignment="Bottom" Padding="10,44,10,10">
+                                <Border.Background>
+                                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                        <GradientStop Color="#00071114" Offset="0" />
+                                        <GradientStop Color="#D9000000" Offset="1" />
+                                    </LinearGradientBrush>
+                                </Border.Background>
+                                <TextBlock Text="{Binding Title}" Foreground="{ThemeResource AppOnMediaTextBrush}"
+                                           FontSize="16" FontWeight="SemiBold" MaxLines="2" TextWrapping="Wrap"
+                                           TextTrimming="CharacterEllipsis" />
+                            </Border>
+                        </Grid>
+                        <Grid Grid.Column="{Binding ShelfTextColumn}" Padding="12,10" RowSpacing="4"
+                              Background="{ThemeResource AppPanelSurfaceBrush}" FlowDirection="LeftToRight">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Text="{Binding Title}" Foreground="{ThemeResource AppTextBrush}"
+                                       FontSize="18" FontWeight="SemiBold" MaxLines="2" TextWrapping="Wrap"
+                                       TextTrimming="CharacterEllipsis" />
+                            <StackPanel Grid.Row="1" Spacing="2">
+                                <TextBlock Text="{Binding CardDetailsLine}" Foreground="{ThemeResource AppMutedTextBrush}"
+                                           FontSize="14" MaxLines="2" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{Binding FileSizeText}" Visibility="{Binding CardFileSizeVisibility}"
+                                           Foreground="{ThemeResource AppMutedTextBrush}" FontSize="14" />
+                            </StackPanel>
+                            <!-- The summary takes the height left above the cast and trims on a whole line. -->
+                            <Grid Grid.Row="2" Grid.RowSpan="2" Visibility="{Binding ShelfVodTextVisibility}"
+                                  RowSpacing="3" Margin="0,0,0,6">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="*" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+                                <TextBlock Text="{Binding ShelfSummaryText}" Foreground="{ThemeResource AppTextBrush}"
+                                           FontSize="14" LineHeight="20" LineStackingStrategy="BlockLineHeight"
+                                           TextWrapping="WrapWholeWords" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Grid.Row="1" Text="{Binding ShelfCastText}" Visibility="{Binding ShelfCastVisibility}"
+                                           Foreground="{ThemeResource AppMutedTextBrush}" FontSize="13" MaxLines="2"
+                                           TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
+                            </Grid>
+                            <StackPanel Grid.Row="2" Visibility="{Binding EpgVisibility}" Spacing="3">
+                                <TextBlock Text="{Binding NowText}" Visibility="{Binding NowVisibility}"
+                                           Foreground="{ThemeResource AppTextBrush}" FontSize="14" MaxLines="3"
+                                           TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
+                                <ProgressBar Value="{Binding ProgressValue}" Maximum="100" Height="3" Padding="0"
+                                             Visibility="{Binding ProgressVisibility}" Foreground="{ThemeResource AppAccentBrush}"
+                                             Background="{ThemeResource AppLineBrush}" IsHitTestVisible="False" />
+                                <TextBlock Text="{Binding NextText}" Visibility="{Binding NextVisibility}"
+                                           Foreground="{ThemeResource AppMutedTextBrush}" FontSize="14" MaxLines="3"
+                                           TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                            <ProgressBar Grid.Row="3" VerticalAlignment="Bottom" Value="{Binding WatchProgressValue}"
+                                         Maximum="100" Height="3" Padding="0" Visibility="{Binding WatchProgressVisibility}"
+                                         Foreground="{ThemeResource AppAccentBrush}" Background="{ThemeResource AppLineBrush}"
+                                         IsHitTestVisible="False" />
+                        </Grid>
                     </Grid>
                 </Border>
             </Grid>
@@ -318,27 +397,6 @@
                     <RowDefinition Height="*" />
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
-                    <StackPanel x:Name="SearchResultsPanel" Grid.Row="0" Visibility="Collapsed" Spacing="12">
-                        <Grid>
-                            <TextBlock x:Name="SearchResultsCount" Foreground="{ThemeResource AppTextBrush}"
-                                       FontSize="22" FontWeight="SemiBold" />
-                        </Grid>
-                        <!-- Folder chips wrap onto rows (two by default); "+N more" opens the rest. No sideways scrolling. -->
-                        <Grid ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <ScrollViewer MaxHeight="190" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
-                                          HorizontalScrollMode="Disabled">
-                                <local:WrapPanel x:Name="SearchCategoryChips" MaxRows="2" />
-                            </ScrollViewer>
-                            <Button x:Name="SearchChipsToggle" Grid.Column="1" VerticalAlignment="Top"
-                                    Visibility="Collapsed" Padding="12,7" MinHeight="0"
-                                    Style="{StaticResource AppQuietButtonStyle}"
-                                    Click="SearchChipsToggle_Click" />
-                        </Grid>
-                    </StackPanel>
                     <Grid x:Name="OpenShelfHeader" Grid.Row="0" Visibility="Collapsed" ColumnSpacing="18">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
@@ -582,6 +640,7 @@
                                                       ItemTemplate="{StaticResource CatalogCardTemplate}"
                                                       ItemsPanel="{StaticResource HorizontalShelfPanel}"
                                                       Style="{StaticResource AppShelfGridViewStyle}"
+                                                      ItemContainerStyle="{StaticResource AppWideShelfGridViewItemStyle}"
                                                       ShowsScrollingPlaceholders="False"
                                                       Visibility="{Binding PreviewVisibility}"
                                                       ItemClick="ShelfCards_ItemClick"
@@ -608,7 +667,7 @@
                               ItemTemplate="{StaticResource CatalogCardTemplate}"
                               ItemsPanel="{StaticResource CatalogGridPanel}"
                               Style="{StaticResource AppShelfGridViewStyle}"
-                              Margin="-8,0,-20,0"
+                              Margin="-16,0,-28,0"
                               ItemClick="ShelfCards_ItemClick"
                               KeyDown="OpenShelfGrid_KeyDown"
                               Loaded="OpenShelfGrid_Loaded"

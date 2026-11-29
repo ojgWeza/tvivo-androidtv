@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml.Hosting;
+using System.Numerics;
 using Windows.Storage.Streams;
 using System.ComponentModel;
 using System.Collections.ObjectModel;
@@ -29,16 +30,24 @@ public sealed partial class CatalogLandingPage : UserControl
     private readonly HoverRequestScheduler _hoverRequestScheduler = new();
     private CatalogCard? _hoveredCard;
     private FrameworkElement? _hoveredCardElement;
-    private FrameworkElement? _cardToolTipOwner;
-    private ToolTip? _cardToolTip;
-    private TextBlock? _cardToolTipTitle;
-    private TextBlock? _cardToolTipDetails;
-    private TextBlock? _cardToolTipSummary;
-    private TextBlock? _cardToolTipNow;
-    private TextBlock? _cardToolTipNext;
-    private TextBlock? _cardToolTipCast;
     private bool _summaryTriggeredByFocus;
     private HoverRequestScheduler.Lease? _hoverLease;
+    private readonly Dictionary<GridView, ScrollViewer> _catalogGridScrollViewers = new();
+    private readonly Dictionary<ScrollViewer, (double Horizontal, double Vertical)> _shelfViewOffsets = new();
+    private readonly DispatcherTimer _shelfExpansionDwellTimer = new() { Interval = CatalogCardExpansionPolicy.Dwell };
+    private readonly DispatcherTimer _shelfExpansionLeaveTimer = new() { Interval = CatalogCardExpansionPolicy.LeaveGrace };
+    private CatalogCard? _shelfExpansionCandidate;
+    private GridView? _shelfCandidateGrid;
+    private GridViewItem? _shelfCandidateContainer;
+    private CatalogCard? _expandedShelfCard;
+    private GridView? _expandedShelfGrid;
+    private GridViewItem? _expandedShelfContainer;
+    private readonly List<GridViewItem> _shiftedShelfContainers = new();
+    private CatalogCardExpansionPolicy.Point? _lastShelfPointerPoint;
+    private CatalogCardExpansionPolicy.Point? _currentShelfPointerPoint;
+    private bool _shelfPointerNeedsMovement;
+    private long _shelfExpansionGeneration;
+    private long _shelfCandidateGeneration;
     private readonly CatalogRefreshService _refresh = App.Services.GetRequiredService<CatalogRefreshService>();
     private readonly CatalogRefreshPolicyStore _refreshPolicyStore = new();
     private readonly CatalogRefreshRetry _refreshRetry = new();
@@ -56,8 +65,8 @@ public sealed partial class CatalogLandingPage : UserControl
     private string? _openShelfId;
     private CatalogItemType? _openShelfType;
     private CatalogMode _activeMode = CatalogMode.MyTvivo;
-    private CategorySort _categorySort = CategorySort.Visited;
-    private CategorySort _renderedShelfSort = CategorySort.Visited;
+    private CategorySort _categorySort = CategorySort.RecentlyAdded;
+    private CategorySort _renderedShelfSort = CategorySort.RecentlyAdded;
     private int _offset;
     private long _loadGeneration;
     private readonly HashSet<(string AccountId, CatalogItemType Type)> _scheduledRetries = new();
@@ -214,6 +223,7 @@ public sealed partial class CatalogLandingPage : UserControl
     private ScrollViewer? _shelfScrollViewer;
     private ScrollViewer? _openShelfScrollViewer;
     private long _lastWheelDiagnosticAt;
+    private long _lastWheelArriveAt;
     private string _shelfViewportReason = "scroll";
     private long _lastShelfWindowLogAt;
     private readonly HashSet<(CatalogMode Mode, string ShelfId)> _shelfPreviewLoadsInFlight = new();
@@ -342,6 +352,8 @@ public sealed partial class CatalogLandingPage : UserControl
             Task.Run(() => _refresh.RefreshTypeAsync(account, type, cancellationToken), cancellationToken));
         lock (ArtworkPagesLock) ArtworkPages.Add(new WeakReference<CatalogLandingPage>(this));
         InitializeComponent();
+        _shelfExpansionDwellTimer.Tick += ShelfExpansionDwellTimer_Tick;
+        _shelfExpansionLeaveTimer.Tick += ShelfExpansionLeaveTimer_Tick;
         SpotlightTouchHint.Visibility = Windows.Devices.Input.PointerDevice.GetPointerDevices()
             .Any(device => device.PointerDeviceType == Windows.Devices.Input.PointerDeviceType.Touch)
             ? Visibility.Visible : Visibility.Collapsed;
@@ -359,6 +371,23 @@ public sealed partial class CatalogLandingPage : UserControl
         SpotlightStripViewer.AddHandler(UIElement.PointerWheelChangedEvent,
             new PointerEventHandler(SpotlightStripViewer_PointerWheelChanged), true);
         CatalogPageRoot.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(SpotlightPage_KeyDown), true);
+        // Catch-all: wheel anywhere on the page (headers, gaps, inner horizontal viewers) scrolls the visible list.
+        CatalogPageRoot.AddHandler(UIElement.PointerWheelChangedEvent,
+            new PointerEventHandler((_, e) =>
+            {
+                var now = Environment.TickCount64;
+                if (now - Interlocked.Read(ref _lastWheelArriveAt) >= 250)
+                {
+                    Interlocked.Exchange(ref _lastWheelArriveAt, now);
+                    LaunchDiagnostics.Write($"event=catalog.wheel-arrive handled={e.Handled} source={e.OriginalSource?.GetType().Name} expanded=false contentHit={ContentState.IsHitTestVisible} opacity={ContentState.Opacity}");
+                }
+                if (e.GetCurrentPoint(CatalogPageRoot).Properties.MouseWheelDelta != 0)
+                    EndCatalogHover("wheel");
+                if (!e.Handled)
+                {
+                    RouteCatalogVerticalWheel(e, "page");
+                }
+            }), true);
         SpotlightStripItems.LayoutUpdated += SpotlightStripItems_LayoutUpdated;
         _epgTimer.Tick += EpgTimer_Tick;
         _perfSummaryTimer.Tick += PerfSummaryTimer_Tick;
@@ -385,26 +414,7 @@ public sealed partial class CatalogLandingPage : UserControl
     {
         using var perfScope = PerfScope.Begin("CatalogThemeApply");
         UpdateModeChrome();
-        foreach (var button in SearchCategoryChips.Children.OfType<Button>())
-        {
-            var groupId = button.Tag as string ?? string.Empty;
-            ApplySearchCategoryChipState(button, string.Equals(groupId, _selectedGroupId ?? string.Empty, StringComparison.Ordinal));
-        }
 
-        ApplyCardToolTipTheme();
-    }
-
-    private void ApplyCardToolTipTheme()
-    {
-        if (_cardToolTip is not { } toolTip) return;
-        toolTip.RequestedTheme = CatalogPageRoot.ActualTheme;
-        toolTip.Background = ThemeBrush("AppPanelSurfaceBrush");
-        toolTip.Foreground = ThemeBrush("AppTextBrush");
-        toolTip.BorderBrush = ThemeBrush("AppLineBrush");
-        var foreground = ThemeBrush("AppTextBrush");
-        foreach (var textBlock in new[]
-                 { _cardToolTipTitle, _cardToolTipDetails, _cardToolTipSummary, _cardToolTipNow, _cardToolTipNext, _cardToolTipCast })
-            if (textBlock is not null) textBlock.Foreground = foreground;
     }
 
     public void SetActive(bool active)
@@ -422,7 +432,7 @@ public sealed partial class CatalogLandingPage : UserControl
         if (active && _pendingInitialShelfCards is not null) _initialShelfCardsTimer?.Start();
         else if (!active) _initialShelfCardsTimer?.Stop();
         UpdatePerfTimerLifecycle();
-        if (!active) CancelHoverRequest();
+        if (!active) EndCatalogHover("deactivate");
         if (active) ScheduleShelfViewportUpdate("activate");
         else _shelfViewportPollTimer?.Stop();
         if (!active) CancelSpotlightAsyncWork();
@@ -489,7 +499,7 @@ public sealed partial class CatalogLandingPage : UserControl
     {
         _renderedPageCache.Clear();
         CancelSavedStartupAuthentication();
-        CancelHoverRequest();
+        CancelHoverRequest("deactivate");
         Interlocked.Increment(ref _loadGeneration);
         Interlocked.Increment(ref _pageQueryGeneration);
         _account = null;
@@ -908,6 +918,7 @@ public sealed partial class CatalogLandingPage : UserControl
 
     public async Task PrepareModeAsync(CatalogMode mode, CatalogEntryIntent intent = CatalogEntryIntent.Restore)
     {
+        EndCatalogHover("mode-change");
         if (CatalogScrollEntryPolicy.ShouldResetToTop(intent))
         {
             Interlocked.Increment(ref _browseRestoreGeneration);
@@ -937,7 +948,7 @@ public sealed partial class CatalogLandingPage : UserControl
             return;
         }
 
-        CancelHoverRequest();
+        CancelHoverRequest("deactivate");
 
         var leavingOpenFolder = _renderedSnapshot is not null && _renderedOpenShelfId is not null;
         if (leavingOpenFolder)
@@ -1020,7 +1031,7 @@ public sealed partial class CatalogLandingPage : UserControl
     private void CacheRenderedPage()
     {
         if (_account is not { } account || _renderedSnapshot is not { } snapshot ||
-            snapshot.Mode != _activeMode || _openShelfId is not null || snapshot.IsFlatSearch ||
+            snapshot.Mode != _activeMode || _openShelfId is not null ||
             !string.IsNullOrWhiteSpace(SearchBox.Text) || !IsSnapshotCurrent(snapshot)) return;
         if (_renderedPageCache.Store(account.AccountId, snapshot.Mode.ToString(), snapshot.Revision,
                 new RenderedCatalogPage(snapshot, _renderedShelves)))
@@ -1040,7 +1051,6 @@ public sealed partial class CatalogLandingPage : UserControl
         _selectedGroupId = page.Snapshot.SelectedGroupId;
         _offset = page.Snapshot.Offset;
         _renderedShelfSort = _categorySort;
-        SearchResultsPanel.Visibility = Visibility.Collapsed;
         OpenShelfHeader.Visibility = Visibility.Collapsed;
         OpenShelfGrid.Visibility = Visibility.Collapsed;
         ShelvesItems.Visibility = Visibility.Visible;
@@ -1211,7 +1221,7 @@ public sealed partial class CatalogLandingPage : UserControl
         var accountChanged = _account?.AccountId != account.AccountId;
         var previousAccountId = _account?.AccountId;
         if (accountChanged) CancelShelfPreviewLoads();
-        if (accountChanged) CancelHoverRequest();
+        if (accountChanged) CancelHoverRequest("deactivate");
         _account = account;
         if (connection is not null || accountChanged)
             _connection = connection;
@@ -1249,7 +1259,7 @@ public sealed partial class CatalogLandingPage : UserControl
         _renderedPageCache.Clear();
         CancelSavedStartupAuthentication();
         CancelShelfPreviewLoads();
-        CancelHoverRequest();
+        CancelHoverRequest("deactivate");
         LaunchDiagnostics.Write("event=catalog.load reason=saved-account-startup reused=false");
         var generation = Interlocked.Increment(ref _loadGeneration);
         Interlocked.Increment(ref _pageQueryGeneration);
@@ -1726,28 +1736,6 @@ public sealed partial class CatalogLandingPage : UserControl
             var type = TypeForMode(mode);
             var categoryDescriptors = _repository.GetCategoryShelfDescriptors(account, type, filter);
             var groups = categoryDescriptors.Select(descriptor => descriptor.Group).ToArray();
-            if (openShelfId is null && mode != CatalogMode.MyTvivo && !string.IsNullOrWhiteSpace(filter))
-            {
-                var groupNames = groups.ToDictionary(group => group.Id, group => group.DisplayName, StringComparer.Ordinal);
-                var matchCounts = _repository.GetCategoryMatchCounts(account, type, filter)
-                    .Where(match => match.MatchCount > 0)
-                    .OrderByDescending(match => match.MatchCount)
-                    .ThenBy(match => groupNames.GetValueOrDefault(match.CategoryId, match.CategoryId), StringComparer.CurrentCultureIgnoreCase)
-                    .ToArray();
-                var searchGroupId = requestedGroupId is not null && matchCounts.Any(match => match.CategoryId == requestedGroupId)
-                    ? requestedGroupId
-                    : null;
-                var searchFirstPage = _repository.GetChannels(account, _connection, type, searchGroupId, filter, 0, PageSize, sortOrder: ToItemSortOrder(sort));
-                var searchLastValidOffset = searchFirstPage.TotalCount == 0 ? 0 : ((searchFirstPage.TotalCount - 1) / PageSize) * PageSize;
-                var searchOffset = Math.Clamp(requestedOffset, 0, searchLastValidOffset);
-                var searchPage = searchOffset == 0
-                    ? searchFirstPage
-                    : _repository.GetChannels(account, _connection, type, searchGroupId, filter, searchOffset, PageSize, sortOrder: ToItemSortOrder(sort));
-                return new CatalogSnapshot(mode, groups, searchGroupId, searchOffset, searchPage, Array.Empty<CatalogShelf>(),
-                    SearchCategoryCounts: matchCounts.Select(match => new SearchCategoryCount(match.CategoryId,
-                        groupNames.GetValueOrDefault(match.CategoryId, match.CategoryId), match.MatchCount)).ToArray(),
-                    IsFlatSearch: true, SearchFilter: filter);
-            }
             if (openShelfId is "__continue" or "__recent_added" or "__recent_played" or "__favorites")
             {
                 var allItems = openShelfId switch
@@ -1785,7 +1773,7 @@ public sealed partial class CatalogLandingPage : UserControl
 
         var spotlightRevision = _spotlightSettingsService.Revision;
         var spotlight = await Task.Run(() => BuildSpotlightShelves(account, mode, snapshot.Shelves));
-        return snapshot with { SpotlightSource = spotlight, SpotlightRevision = spotlightRevision,
+        return snapshot with { Filter = filter ?? string.Empty, SpotlightSource = spotlight, SpotlightRevision = spotlightRevision,
             Revision = pageRevision };
     }
 
@@ -2048,8 +2036,7 @@ public sealed partial class CatalogLandingPage : UserControl
                 var epgId = card.Channel!.Metadata["epg_channel_id"];
                 nowNext.TryGetValue(epgId, out var programme);
                 card.ApplyNowNext(programme);
-                if (ReferenceEquals(_hoveredCard, card) && _hoveredCardElement is { } hoveredElement)
-                    ShowCardToolTip(card, hoveredElement);
+                UpdateCardAutomationNameForRealized(card);
             }
         }
         catch (Exception exception)
@@ -2161,7 +2148,8 @@ public sealed partial class CatalogLandingPage : UserControl
     {
         CategorySort.AlphabeticalAsc => channels.OrderBy(channel => channel.DisplayName, StringComparer.CurrentCultureIgnoreCase).ThenBy(channel => channel.Id, StringComparer.Ordinal).ToArray(),
         CategorySort.AlphabeticalDesc => channels.OrderByDescending(channel => channel.DisplayName, StringComparer.CurrentCultureIgnoreCase).ThenBy(channel => channel.Id, StringComparer.Ordinal).ToArray(),
-        CategorySort.RecentlyAdded => channels.OrderByDescending(channel => channel.AddedAt).ThenBy(channel => channel.Id, StringComparer.Ordinal).ToArray(),
+        // RecentlyAdded is the default: activity lists (continue watching, favourites, recently
+        // played) keep their own order, and the Recently added list already arrives newest first.
         CategorySort.RecentlyUpdated => channels.OrderByDescending(ItemUpdatedAt).ThenBy(channel => channel.Id, StringComparer.Ordinal).ToArray(),
         _ => channels,
     };
@@ -2390,6 +2378,7 @@ public sealed partial class CatalogLandingPage : UserControl
         {
             if (metadata is not null) card.ApplyMetadata(metadata);
             card.NotifyMetadataChanged();
+            UpdateCardAutomationNameForRealized(card);
         }
     }
 
@@ -2410,30 +2399,37 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private static bool IsMatchingCard(CatalogCard card, string accountId, CatalogItemType type, string itemId) =>
         card.Type == type && card.Channel is { } channel && channel.ProviderAccountId == accountId && channel.Id == itemId;
-
     private void CatalogCard_PointerEntered(object sender, PointerRoutedEventArgs args)
     {
-        if (sender is FrameworkElement cardRoot)
-            SetCardArtworkState(cardRoot, IsCardKeyboardFocused(cardRoot) ? "Focused" : "PointerOver");
-        BeginCardSummary(sender as FrameworkElement, triggeredByFocus: false);
+        if (sender is not FrameworkElement cardRoot) return;
+        SetCardArtworkState(cardRoot, IsCardKeyboardFocused(cardRoot) ? "Focused" : "PointerOver");
+        if (ShelfOwnerFor(cardRoot) is not null)
+        {
+            if (ReferenceEquals(_expandedShelfContainer, CardContainerFor(cardRoot)))
+                _shelfExpansionLeaveTimer.Stop();
+            return;
+        }
+        BeginCardSummary(cardRoot, triggeredByFocus: false);
     }
 
     private void CatalogCard_GotFocus(object sender, RoutedEventArgs args)
     {
-        if (sender is FrameworkElement cardRoot)
-            SetCardArtworkState(cardRoot, IsCardKeyboardFocused(cardRoot) ? "Focused" : "PointerOver");
-
-        var focusState = args.OriginalSource is UIElement focusedElement
-            ? focusedElement.FocusState
-            : (sender as UIElement)?.FocusState;
-        if (focusState is not (FocusState.Keyboard or FocusState.Programmatic))
-            return;
-
-        BeginCardSummary(sender as FrameworkElement, triggeredByFocus: true);
+        if (sender is not FrameworkElement focusedCard) return;
+        SetCardArtworkState(focusedCard, IsCardKeyboardFocused(focusedCard) ? "Focused" : "PointerOver");
+        var focusState = args.OriginalSource is UIElement focusedElement ? focusedElement.FocusState : (sender as UIElement)?.FocusState;
+        if (focusState is FocusState.Keyboard or FocusState.Programmatic)
+        {
+            if (ShelfOwnerFor(focusedCard) is { } shelf && CardContainerFor(focusedCard) is GridViewItem item &&
+                focusedCard.DataContext is CatalogCard card)
+                ActivateShelfCard(shelf, item, card, triggeredByFocus: true);
+            else
+                BeginCardSummary(focusedCard, triggeredByFocus: true);
+        }
     }
 
     private void BeginCardSummary(FrameworkElement? cardElement, bool triggeredByFocus)
     {
+        if (IsInsideSpotlight(cardElement)) return;
         if (cardElement is not { DataContext: CatalogCard { Channel: { } channel } card } ||
             !_isActive || (_connection is null && _savedStartupAuthCts is null) ||
             _account is not { } account || account.AccountId != channel.ProviderAccountId)
@@ -2442,29 +2438,22 @@ public sealed partial class CatalogLandingPage : UserControl
         if (card.Type == CatalogItemType.Live)
         {
             _hoverRequestScheduler.Cancel();
-            if (_hoveredCardElement is { } previousLiveElement && !ReferenceEquals(previousLiveElement, cardElement))
-                DetachCardToolTip(previousLiveElement);
             _hoveredCard = card;
             _hoveredCardElement = cardElement;
             _hoverLease = null;
             _summaryTriggeredByFocus = triggeredByFocus;
-            ShowCardToolTip(card, cardElement);
             return;
         }
 
         var key = $"{account.AccountId}\0{card.Type}\0{channel.Id}";
         var lease = _hoverRequestScheduler.Begin(key);
-        if (_hoveredCardElement is { } previousElement && !ReferenceEquals(previousElement, cardElement))
-            DetachCardToolTip(previousElement);
         _hoveredCard = card;
         _hoveredCardElement = cardElement;
         _hoverLease = lease;
         _summaryTriggeredByFocus = triggeredByFocus;
         if (!HoverMetadataLookup.NeedsLookup(channel.Metadata.GetValueOrDefault("plot")))
         {
-            // The card already carries a summary: show it, never ask the provider.
             LaunchDiagnostics.Write($"event=hover.metadata source=card type={card.Type}");
-            ShowCardToolTipIfCurrent(card, lease);
             return;
         }
         _ = _hoverRequestScheduler.RunAfterDelayAsync(lease, TimeSpan.FromMilliseconds(800), async cancellationToken =>
@@ -2475,16 +2464,164 @@ public sealed partial class CatalogLandingPage : UserControl
                 var metadata = await _hoverMetadataLookup.GetAsync(account, card.Type, channel.Id, cancellationToken);
                 await UpdateHoverResultOnUiAsync(card, account, channel.Id, lease, metadata);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-            }
-            catch
-            {
-                await UpdateHoverResultOnUiAsync(card, account, channel.Id, lease, null);
-            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+            catch { await UpdateHoverResultOnUiAsync(card, account, channel.Id, lease, null); }
         });
         _ = ApplyCachedHoverMetadataAsync(card, account, lease);
     }
+
+    private static FrameworkElement CardContainerFor(FrameworkElement cardElement)
+    {
+        for (DependencyObject? current = cardElement; current is not null; current = VisualTreeHelper.GetParent(current))
+            if (current is GridViewItem) return (FrameworkElement)current;
+        return cardElement;
+    }
+
+    private GridView? ShelfOwnerFor(DependencyObject element)
+    {
+        for (var current = element; current is not null; current = VisualTreeHelper.GetParent(current))
+            if (current is GridView gridView)
+                return ReferenceEquals(gridView, OpenShelfGrid) ? null : gridView;
+        return null;
+    }
+
+    private static GridViewItem? CardItemFromSource(DependencyObject? source, GridView gridView)
+    {
+        for (var current = source; current is not null && !ReferenceEquals(current, gridView);
+             current = VisualTreeHelper.GetParent(current))
+            if (current is GridViewItem item) return item;
+        return null;
+    }
+
+    // A generated GridViewItem carries its card in Content; DataContext is not guaranteed to be the item.
+    private static CatalogCard? ShelfCardOf(GridViewItem? item) =>
+        item?.Content as CatalogCard ?? item?.DataContext as CatalogCard;
+
+    private void CancelShelfExpansionCandidate()
+    {
+        _shelfExpansionDwellTimer.Stop();
+        _shelfCandidateGeneration = ++_shelfExpansionGeneration;
+        _shelfExpansionCandidate = null;
+        _shelfCandidateGrid = null;
+        _shelfCandidateContainer = null;
+    }
+
+    private static void ResetShelfContainer(GridViewItem container)
+    {
+        container.ClearValue(FrameworkElement.WidthProperty);
+        container.ClearValue(FrameworkElement.MarginProperty);
+        container.ClearValue(UIElement.RenderTransformProperty);
+        container.ClearValue(Canvas.ZIndexProperty);
+    }
+
+    private void CollapseShelfExpansion(string reason)
+    {
+        ++_shelfExpansionGeneration;
+        CancelShelfExpansionCandidate();
+        _shelfExpansionLeaveTimer.Stop();
+        var card = _expandedShelfCard;
+        var container = _expandedShelfContainer;
+        _expandedShelfCard = null;
+        _expandedShelfContainer = null;
+        _expandedShelfGrid = null;
+        foreach (var shifted in _shiftedShelfContainers) shifted.ClearValue(UIElement.RenderTransformProperty);
+        _shiftedShelfContainers.Clear();
+        if (container is not null) ResetShelfContainer(container);
+        if (card is not null)
+        {
+            card.SetShelfExpansion(false);
+            if (container is not null && ReferenceEquals(ShelfCardOf(container), card))
+                UpdateCardAutomationName(container, card);
+            LaunchDiagnostics.Write($"event=card.expand.close reason={reason}");
+        }
+        _lastShelfPointerPoint = _currentShelfPointerPoint;
+        _shelfPointerNeedsMovement = true;
+    }
+
+    private void ActivateShelfCard(GridView gridView, GridViewItem container, CatalogCard card, bool triggeredByFocus)
+    {
+        if (!_isActive || gridView.Visibility != Visibility.Visible || card.Channel is null) return;
+        if (ReferenceEquals(_expandedShelfCard, card) && ReferenceEquals(_expandedShelfContainer, container))
+        {
+            _shelfExpansionLeaveTimer.Stop();
+            return;
+        }
+        EndCatalogHover(triggeredByFocus ? "focus-change" : "pointer-move");
+        var viewer = _catalogGridScrollViewers.GetValueOrDefault(gridView) ?? FindShelfScrollViewer(gridView);
+        if (viewer is null || viewer.ViewportWidth <= 0)
+        {
+            LaunchDiagnostics.Write($"event=card.expand.skip reason=no-viewport viewer={(viewer is not null)}");
+            return;
+        }
+        var widths = CatalogCardExpansionPolicy.GetWidths(card.Width, CatalogCardExpansionPolicy.DefaultGap,
+            Math.Max(0, viewer.ViewportWidth - 32));
+        double posterLeft;
+        try { posterLeft = container.TransformToVisual(viewer).TransformPoint(new Windows.Foundation.Point(0, 0)).X; }
+        catch (InvalidOperationException) { return; }
+        var extra = widths.Expanded - widths.Compact;
+        var direction = CatalogCardExpansionPolicy.DirectionFor(posterLeft, viewer.ViewportWidth - 16, widths.Expanded);
+        var faceLeft = !widths.IsNarrow && direction == CatalogCardExpansionPolicy.ShelfDirection.Left;
+        if (faceLeft && posterLeft - extra < 16)
+        {
+            LaunchDiagnostics.Write($"event=card.expand.skip reason=no-room posterLeft={posterLeft:0} extra={extra:0}");
+            return;
+        }
+
+        _expandedShelfCard = card;
+        _expandedShelfContainer = container;
+        _expandedShelfGrid = gridView;
+        if (faceLeft)
+        {
+            var activeIndex = gridView.IndexFromContainer(container);
+            if (activeIndex < 0) { CollapseShelfExpansion("recycle"); return; }
+            for (var index = 0; index < activeIndex; index++)
+            {
+                if (gridView.ContainerFromIndex(index) is not GridViewItem previous) continue;
+                previous.RenderTransform = new TranslateTransform { X = -extra };
+                _shiftedShelfContainers.Add(previous);
+            }
+            container.Margin = new Thickness(-extra, 0, CatalogCardExpansionPolicy.DefaultGap, 10);
+        }
+        container.Width = widths.Expanded;
+        Canvas.SetZIndex(container, 1);
+        card.SetShelfExpansion(true, faceLeft, widths.IsNarrow);
+        UpdateCardAutomationName(container, card);
+        BeginCardSummary(container.ContentTemplateRoot as FrameworkElement, triggeredByFocus);
+        _shelfPointerNeedsMovement = true;
+        _lastShelfPointerPoint = _currentShelfPointerPoint;
+        LaunchDiagnostics.Write($"event=card.expand.open dir={(widths.IsNarrow ? "narrow" : faceLeft ? "left" : "right")}");
+    }
+
+    private void ShelfExpansionDwellTimer_Tick(object? sender, object args)
+    {
+        _shelfExpansionDwellTimer.Stop();
+        if (_shelfCandidateGeneration == _shelfExpansionGeneration &&
+            _shelfCandidateGrid is { } grid && _shelfCandidateContainer is { } container &&
+            _shelfExpansionCandidate is { } card && ReferenceEquals(ShelfCardOf(container), card))
+            ActivateShelfCard(grid, container, card, triggeredByFocus: false);
+        CancelShelfExpansionCandidate();
+    }
+
+    private void ShelfExpansionLeaveTimer_Tick(object? sender, object args)
+    {
+        _shelfExpansionLeaveTimer.Stop();
+        if (_expandedShelfContainer is not { } container || _currentShelfPointerPoint is not { } point) return;
+        if (container.FocusState is FocusState.Keyboard or FocusState.Programmatic) return;
+        Windows.Foundation.Rect bounds;
+        try
+        {
+            bounds = container.TransformToVisual(CatalogPageRoot).TransformBounds(
+                new Windows.Foundation.Rect(0, 0, container.ActualWidth, container.ActualHeight));
+        }
+        catch (InvalidOperationException) { EndCatalogHover("recycle"); return; }
+        if (point.X >= bounds.Left && point.X <= bounds.Right && point.Y >= bounds.Top && point.Y <= bounds.Bottom)
+            return;
+        EndCatalogHover("leave");
+    }
+
+    private void EndCatalogHover(string reason) => CancelHoverRequest(reason);
+
+    private void CatalogLayoutChanged() => EndCatalogHover("scroll");
 
     private async Task ApplyCachedHoverMetadataAsync(CatalogCard card, ProviderAccount account,
         HoverRequestScheduler.Lease lease)
@@ -2500,7 +2637,7 @@ public sealed partial class CatalogLandingPage : UserControl
                 if (!IsCurrentHover(card, lease)) return;
                 card.SetHoverMetadata(metadata);
                 NotifyMetadataChanged(account.AccountId, card.Type, channel.Id);
-                ShowCardToolTipIfCurrent(card, lease);
+                UpdateCardAutomationNameForRealized(card);
                 _hoverRequestScheduler.Cancel(lease);
             });
         }
@@ -2524,99 +2661,73 @@ public sealed partial class CatalogLandingPage : UserControl
             if (!IsCurrentHover(card, lease)) return;
             card.SetHoverMetadata(metadata);
             if (metadata is not null) NotifyMetadataChanged(account.AccountId, card.Type, itemId);
-            ShowCardToolTipIfCurrent(card, lease);
+            UpdateCardAutomationNameForRealized(card);
         });
 
-    private void ShowCardToolTipIfCurrent(CatalogCard card, HoverRequestScheduler.Lease lease)
+    private bool IsInsideSpotlight(DependencyObject? element)
     {
-        if (!IsCurrentHover(card, lease) || _hoveredCardElement is not { } cardElement)
-            return;
-
-        ShowCardToolTip(card, cardElement);
+        for (var current = element; current is not null; current = VisualTreeHelper.GetParent(current))
+            if (ReferenceEquals(current, SpotlightPanel)) return true;
+        return false;
     }
 
-    private void ShowCardToolTip(CatalogCard card, FrameworkElement cardElement)
+    // Wheel input that Windows could not route (injected, no window under the position) is applied here.
+    public void ApplyWheelFallback(int delta)
     {
-        using var perfScope = PerfScope.Begin("HoverLookupUiUpdate");
-        if (!card.HasHoverSummary && card.FileSizeText is null)
+        EndCatalogHover("wheel");
+        var viewer = ActiveVerticalScrollViewer();
+        if (viewer is null || viewer.ScrollableHeight <= 0) return;
+        var requested = Math.Clamp(viewer.VerticalOffset - delta / 120.0 * 3 * 48, 0, viewer.ScrollableHeight);
+        viewer.ChangeView(null, requested, null, true);
+        RevealScrollNavForRecentScroll();
+        var now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _lastWheelDiagnosticAt) >= 250)
         {
-            DetachCardToolTip(cardElement);
-            return;
+            Interlocked.Exchange(ref _lastWheelDiagnosticAt, now);
+            LaunchDiagnostics.Write($"event=catalog.wheel source=fallback offset={viewer.VerticalOffset:0.##} scrollableHeight={viewer.ScrollableHeight:0.##}");
         }
-
-        EnsureCardToolTip();
-        if (_cardToolTip is not { } toolTip || _cardToolTipTitle is null || _cardToolTipDetails is null ||
-            _cardToolTipSummary is null || _cardToolTipNow is null || _cardToolTipNext is null || _cardToolTipCast is null)
-            return;
-
-        _cardToolTipTitle.Text = card.Title;
-        _cardToolTipDetails.Text = card.DetailsLine;
-        _cardToolTipDetails.Visibility = string.IsNullOrWhiteSpace(card.DetailsLine) ? Visibility.Collapsed : Visibility.Visible;
-        _cardToolTipSummary.Text = card.HoverSummaryText;
-        _cardToolTipSummary.Visibility = string.IsNullOrWhiteSpace(card.HoverSummaryText) ? Visibility.Collapsed : Visibility.Visible;
-        _cardToolTipNow.Text = card.NowText;
-        _cardToolTipNow.Visibility = string.IsNullOrWhiteSpace(card.NowText) ? Visibility.Collapsed : Visibility.Visible;
-        _cardToolTipNext.Text = card.NextText;
-        _cardToolTipNext.Visibility = string.IsNullOrWhiteSpace(card.NextText) ? Visibility.Collapsed : Visibility.Visible;
-        _cardToolTipCast.Text = CatalogHoverTextFormatter.Cast(card.HoverCast);
-        _cardToolTipCast.Visibility = string.IsNullOrWhiteSpace(_cardToolTipCast.Text) ? Visibility.Collapsed : Visibility.Visible;
-        AutomationProperties.SetName(toolTip, string.Join(". ", new[]
-        {
-            card.Title, card.DetailsLine, card.HoverSummaryText, card.NowText, card.NextText, _cardToolTipCast.Text,
-        }.Where(value => !string.IsNullOrWhiteSpace(value))));
-
-        if (_cardToolTipOwner is { } previousOwner && !ReferenceEquals(previousOwner, cardElement))
-            DetachCardToolTip(previousOwner);
-        if (!ReferenceEquals(_cardToolTipOwner, cardElement))
-        {
-            ToolTipService.SetToolTip(cardElement, toolTip);
-            _cardToolTipOwner = cardElement;
-        }
-        ApplyCardToolTipTheme();
-        // Pointer-enter can happen before lazy content exists. Open explicitly once its summary arrives.
-        toolTip.IsOpen = true;
     }
 
-    private void EnsureCardToolTip()
-    {
-        if (_cardToolTip is not null) return;
 
-        _cardToolTipTitle = CreateCardToolTipText(fontSize: 18, semiBold: true);
-        _cardToolTipDetails = CreateCardToolTipText();
-        _cardToolTipSummary = CreateCardToolTipText();
-        _cardToolTipNow = CreateCardToolTipText();
-        _cardToolTipNext = CreateCardToolTipText();
-        _cardToolTipCast = CreateCardToolTipText();
-        var content = new StackPanel { Width = 380, Spacing = 8 };
-        content.Children.Add(_cardToolTipTitle);
-        content.Children.Add(_cardToolTipDetails);
-        content.Children.Add(_cardToolTipSummary);
-        content.Children.Add(_cardToolTipNow);
-        content.Children.Add(_cardToolTipNext);
-        content.Children.Add(_cardToolTipCast);
-        _cardToolTip = new ToolTip
+    private void UpdateCardAutomationName(FrameworkElement cardElement, CatalogCard card)
+    {
+        var fileSize = card.FileSizeText;
+        var parts = new[]
         {
-            Padding = new Thickness(14),
-            MaxWidth = 420,
-            MaxHeight = 280,
-            BorderThickness = new Thickness(1),
-            Content = new ScrollViewer
+            card.Title, card.Type.ToString(), card.ShelfIsExpanded ? "Expanded" : null,
+            card.DetailsLine, fileSize, card.HoverSummaryText, card.NowText, card.NextText,
+            CatalogHoverTextFormatter.Cast(card.HoverCast),
+        }.Where(value => !string.IsNullOrWhiteSpace(value));
+        var name = string.Join(". ", parts);
+        AutomationProperties.SetName(cardElement, name);
+        for (var current = VisualTreeHelper.GetParent(cardElement); current is not null; current = VisualTreeHelper.GetParent(current))
+        {
+            if (current is GridViewItem item)
             {
-                MaxHeight = 250,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Content = content,
-            },
-        };
-        ApplyCardToolTipTheme();
+                AutomationProperties.SetName(item, name);
+                break;
+            }
+        }
     }
 
-    private static TextBlock CreateCardToolTipText(double fontSize = 14, bool semiBold = false) => new()
+    private void UpdateCardAutomationNameForRealized(CatalogCard card)
     {
-        FontSize = fontSize,
-        FontWeight = semiBold ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
-        TextWrapping = TextWrapping.WrapWholeWords,
-    };
+        foreach (var container in _liveCatalogCardContainers.OfType<FrameworkElement>())
+            if (ReferenceEquals(container is GridViewItem item ? ShelfCardOf(item) : container.DataContext, card))
+                UpdateCardAutomationName(container, card);
+        if (FindRealizedCardElement(CatalogPageRoot, card) is { } element)
+            UpdateCardAutomationName(element, card);
+    }
+
+    private static FrameworkElement? FindRealizedCardElement(DependencyObject root, CatalogCard card)
+    {
+        if (root is FrameworkElement element && ReferenceEquals(element.DataContext, card))
+            return element;
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
+            if (FindRealizedCardElement(VisualTreeHelper.GetChild(root, index), card) is { } match)
+                return match;
+        return null;
+    }
 
     private Task RunOnUiThreadAsync(Action action)
     {
@@ -2645,21 +2756,31 @@ public sealed partial class CatalogLandingPage : UserControl
             completion.TrySetCanceled();
         return completion.Task;
     }
-
     private void CatalogCard_PointerExited(object sender, PointerRoutedEventArgs args)
     {
-        if (sender is FrameworkElement cardRoot)
-            SetCardArtworkState(cardRoot, IsCardKeyboardFocused(cardRoot) ? "Focused" : "Normal");
-        if (ReferenceEquals(_hoveredCardElement, sender) && !_summaryTriggeredByFocus)
-            CancelHoverRequest();
+        if (sender is FrameworkElement cardRoot) SetCardArtworkState(cardRoot, IsCardKeyboardFocused(cardRoot) ? "Focused" : "Normal");
+        if (sender is FrameworkElement shelfCard && ShelfOwnerFor(shelfCard) is not null)
+        {
+            if (ReferenceEquals(_shelfCandidateContainer, CardContainerFor(shelfCard))) CancelShelfExpansionCandidate();
+            if (ReferenceEquals(_expandedShelfContainer, CardContainerFor(shelfCard)) &&
+                !IsCardKeyboardFocused(shelfCard))
+            {
+                var position = args.GetCurrentPoint(CatalogPageRoot).Position;
+                _currentShelfPointerPoint = new(position.X, position.Y);
+                _shelfExpansionLeaveTimer.Stop();
+                _shelfExpansionLeaveTimer.Start();
+            }
+            return;
+        }
+        if (ReferenceEquals(_hoveredCardElement, sender)) CancelHoverRequest("leave");
     }
 
     private void CatalogCard_LostFocus(object sender, RoutedEventArgs args)
     {
         if (sender is FrameworkElement cardRoot)
             SetCardArtworkState(cardRoot, "Normal");
-        if (!ReferenceEquals(_hoveredCardElement, sender) || !_summaryTriggeredByFocus) return;
-        CancelHoverRequest();
+        if (!ReferenceEquals(_hoveredCardElement, sender)) return;
+        EndCatalogHover("focus-change");
     }
 
     private static bool IsCardKeyboardFocused(FrameworkElement cardRoot)
@@ -2673,7 +2794,7 @@ public sealed partial class CatalogLandingPage : UserControl
         return false;
     }
 
-    private static void SetCardArtworkState(FrameworkElement cardRoot, string state)
+    private void SetCardArtworkState(FrameworkElement cardRoot, string state)
     {
         if (PerfToggles.IsDisabled("lens")) return;
 
@@ -2685,9 +2806,15 @@ public sealed partial class CatalogLandingPage : UserControl
     }
 
     // Lens effect: ease the artwork's own scale; the viewport clip keeps it inside the card.
-    private static void AnimateScale(ScaleTransform transform, double target)
+    private void AnimateScale(ScaleTransform transform, double target)
     {
         if (Math.Abs(transform.ScaleX - target) < 0.001 && Math.Abs(transform.ScaleY - target) < 0.001) return;
+        if (!_uiSettings.AnimationsEnabled)
+        {
+            transform.ScaleX = target;
+            transform.ScaleY = target;
+            return;
+        }
         var storyboard = new Storyboard();
         foreach (var property in new[] { "ScaleX", "ScaleY" })
         {
@@ -2739,39 +2866,34 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private void CatalogCard_DataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
     {
+        if (ReferenceEquals(_expandedShelfContainer, CardContainerFor(sender)) &&
+            !ReferenceEquals(args.NewValue, _expandedShelfCard)) CancelHoverRequest("recycle");
         if (ReferenceEquals(_hoveredCardElement, sender) && !ReferenceEquals(args.NewValue, _hoveredCard))
-            CancelHoverRequest();
+            CancelHoverRequest("recycle");
     }
 
     private void CatalogCard_Unloaded(object sender, RoutedEventArgs args)
     {
+        if (sender is FrameworkElement cardRoot && ReferenceEquals(_expandedShelfContainer, CardContainerFor(cardRoot)))
+            CancelHoverRequest("recycle");
         if (ReferenceEquals(_hoveredCardElement, sender))
-            CancelHoverRequest();
+            CancelHoverRequest("recycle");
     }
 
     private void CatalogLandingPage_Unloaded(object sender, RoutedEventArgs args)
     {
         CommitDeferredShelfStructure();
         CancelShelfPreviewLoads();
-        CancelHoverRequest();
+        CancelHoverRequest("deactivate");
     }
-
-    private void CancelHoverRequest()
+    private void CancelHoverRequest(string reason = "deactivate")
     {
-        DetachCardToolTip(_hoveredCardElement);
+        CollapseShelfExpansion(reason);
         _hoverRequestScheduler.Cancel();
         _hoveredCard = null;
         _hoveredCardElement = null;
         _hoverLease = null;
         _summaryTriggeredByFocus = false;
-    }
-
-    private void DetachCardToolTip(FrameworkElement? element)
-    {
-        if (element is null || !ReferenceEquals(_cardToolTipOwner, element)) return;
-        if (_cardToolTip is { } toolTip) toolTip.IsOpen = false;
-        ToolTipService.SetToolTip(element, null);
-        _cardToolTipOwner = null;
     }
 
     private static CatalogItemType TypeForMode(CatalogMode mode) => mode switch
@@ -2833,13 +2955,12 @@ public sealed partial class CatalogLandingPage : UserControl
     }
 
     private static bool HasCatalogData(CatalogSnapshot snapshot) =>
-        snapshot.IsFlatSearch || snapshot.Groups.Count > 0 || snapshot.Page.TotalCount > 0 || snapshot.Shelves.Count > 0;
+        snapshot.Groups.Count > 0 || snapshot.Page.TotalCount > 0 || snapshot.Shelves.Count > 0;
 
     private static bool HasSameRenderedContent(CatalogSnapshot left, CatalogSnapshot right) =>
         ReferenceEquals(left, right) ||
-        (left.SpotlightRevision == right.SpotlightRevision && left.Mode == right.Mode && left.SelectedGroupId == right.SelectedGroupId && left.Offset == right.Offset &&
-        left.Page.TotalCount == right.Page.TotalCount && left.IsFlatSearch == right.IsFlatSearch &&
-        left.SearchFilter == right.SearchFilter && left.Groups.SequenceEqual(right.Groups) &&
+        (left.SpotlightRevision == right.SpotlightRevision && left.Mode == right.Mode && left.Filter == right.Filter && left.SelectedGroupId == right.SelectedGroupId && left.Offset == right.Offset &&
+        left.Page.TotalCount == right.Page.TotalCount && left.Groups.SequenceEqual(right.Groups) &&
         left.Page.Items.Count == right.Page.Items.Count &&
         left.Page.Items.Zip(right.Page.Items).All(pair => SameVisibleChannel(pair.First, pair.Second)) &&
         left.Shelves.Count == right.Shelves.Count &&
@@ -2860,9 +2981,9 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private bool IsSameVisibleShelfListContext(CatalogSnapshot? previous, CatalogSnapshot next) =>
         previous is not null && _renderedOpenShelfId is null && _openShelfId is null &&
-        ShelvesItems.Visibility == Visibility.Visible && !next.IsFlatSearch && !previous.IsFlatSearch &&
-        previous.Mode == next.Mode && previous.SelectedGroupId == next.SelectedGroupId &&
-        previous.SearchFilter == next.SearchFilter && _renderedShelfSort == _categorySort;
+        ShelvesItems.Visibility == Visibility.Visible &&
+        previous.Mode == next.Mode && previous.Filter == next.Filter && previous.SelectedGroupId == next.SelectedGroupId &&
+        _renderedShelfSort == _categorySort;
 
     private static bool SameVisibleChannel(Channel left, Channel right) =>
         left.Id == right.Id && left.DisplayName == right.DisplayName && left.GroupId == right.GroupId &&
@@ -2929,21 +3050,16 @@ public sealed partial class CatalogLandingPage : UserControl
 
             UpdateModeChrome();
             UpdateEmptyCopy();
-            if (snapshot.IsFlatSearch)
+            if (!string.IsNullOrWhiteSpace(snapshot.Filter) && snapshot.Page.TotalCount == 0)
             {
-                SearchResultsCount.Text = $"{snapshot.Page.TotalCount} {(snapshot.Page.TotalCount == 1 ? "match" : "matches")}";
-                UpdateSearchCategoryChips(snapshot);
-                if (snapshot.Page.TotalCount == 0)
-                {
-                    EmptyTitle.Text = "No matches";
-                    EmptyMessage.Text = $"No matches for \"{snapshot.SearchFilter}\"";
-                }
+                EmptyTitle.Text = "No matches";
+                EmptyMessage.Text = $"No matches for \"{snapshot.Filter}\"";
             }
             bool snapshotChanged;
             bool contentChanged;
             bool spotlightChanged;
             bool shouldRender;
-            var sameOrderedShelfIds = _openShelfId is null && !snapshot.IsFlatSearch &&
+            var sameOrderedShelfIds = _openShelfId is null &&
                 _renderedShelves.Select(shelf => shelf.Id)
                     .SequenceEqual(DeduplicateShelves(snapshot.Shelves).Select(shelf => shelf.Id), StringComparer.Ordinal);
             var preserveShelfOrder = deferShelfStructure || IsSameVisibleShelfListContext(previousSnapshot, snapshot);
@@ -2969,7 +3085,7 @@ public sealed partial class CatalogLandingPage : UserControl
                 _renderedOpenShelfId = _openShelfId;
             }
             _renderedShelfSort = _categorySort;
-            _renderedSnapshot = _openShelfId is null && !snapshot.IsFlatSearch && _pendingInitialShelfCards is null
+            _renderedSnapshot = _openShelfId is null && _pendingInitialShelfCards is null
                 ? snapshot with { Shelves = ProjectRenderedShelves() }
                 : snapshot;
             _lastAppliedSourceSnapshot = snapshot;
@@ -2979,7 +3095,7 @@ public sealed partial class CatalogLandingPage : UserControl
                 ResetBrowseScroll();
             UpdatePaging(snapshot.Page.TotalCount);
 
-            if ((snapshot.IsFlatSearch && snapshot.Page.TotalCount == 0) || (!snapshot.IsFlatSearch && snapshot.Shelves.Count == 0))
+            if (_openShelfId is null && snapshot.Shelves.Count == 0 || _openShelfId is not null && snapshot.Page.TotalCount == 0)
                 SetState(empty: true);
             else
                 SetState(content: true);
@@ -2997,7 +3113,7 @@ public sealed partial class CatalogLandingPage : UserControl
                 else
                     RestoreBrowseStateIfMatching(snapshot.Mode, preserveScrollOffset);
             }
-            if (_openShelfId is null && !snapshot.IsFlatSearch && snapshot.Mode != CatalogMode.MyTvivo &&
+            if (_openShelfId is null && snapshot.Mode != CatalogMode.MyTvivo &&
                 _pendingInitialShelfCards is null)
                 ScheduleShelfViewportUpdate("apply");
             if (ContentState.Opacity >= 1)
@@ -3170,7 +3286,7 @@ public sealed partial class CatalogLandingPage : UserControl
             : SpotlightViewportState.Create(ids, viewport, !_uiSettings.AnimationsEnabled).Idle();
         if (!previousIds.SequenceEqual(ids, StringComparer.Ordinal)) _spotlightReturnId = null;
         _spotlightCard = _spotlightState.OpenIndex is int open ? _spotlightCards[open] : null;
-        SpotlightPanel.Visibility = _openShelfId is null && _renderedSnapshot?.IsFlatSearch != true &&
+        SpotlightPanel.Visibility = _openShelfId is null && string.IsNullOrWhiteSpace(SearchBox.Text) &&
             _activeMode != CatalogMode.LiveTv ? Visibility.Visible : Visibility.Collapsed;
         SpotlightEmptySettingsButton.Visibility = cards.Length == 0 && SpotlightPanel.Visibility == Visibility.Visible
             ? Visibility.Visible : Visibility.Collapsed;
@@ -3472,6 +3588,8 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private void SpotlightStripViewer_ViewChanged(object sender, ScrollViewerViewChangedEventArgs args)
     {
+        // The strip's own movement (including auto-advance) never moves shelf cards, so it must
+        // not close an expanded card. Wheel input is closed by the wheel handlers.
         if (args.IsIntermediate && !_spotlightSlideTimer.IsEnabled) StartSpotlightLayout();
         _spotlightIsScrolling = args.IsIntermediate;
         RefreshSpotlightWindow(SpotlightStripViewer.HorizontalOffset);
@@ -3633,8 +3751,11 @@ public sealed partial class CatalogLandingPage : UserControl
         return false;
     }
 
-    private void SpotlightStripViewer_PointerWheelChanged(object sender, PointerRoutedEventArgs args) =>
+    private void SpotlightStripViewer_PointerWheelChanged(object sender, PointerRoutedEventArgs args)
+    {
+        if (args.GetCurrentPoint(CatalogPageRoot).Properties.MouseWheelDelta != 0) EndCatalogHover("wheel");
         RouteCatalogVerticalWheel(args, "spotlight");
+    }
 
     private void SpotlightAutoTimer_Tick(object? sender, object args)
     {
@@ -4219,7 +4340,7 @@ public sealed partial class CatalogLandingPage : UserControl
                 }
                 else if (openShelfId is null && position.FocusedCardId is { } shelfCardId)
                 {
-                    if (_renderedSnapshot?.IsFlatSearch == true && OpenShelfGrid.Visibility == Visibility.Visible)
+                    if (OpenShelfGrid.Visibility == Visibility.Visible && _openShelfId is null && !string.IsNullOrWhiteSpace(SearchBox.Text))
                     {
                         var card = OpenShelfGrid.Items.OfType<CatalogCard>().FirstOrDefault(item => item.Id == shelfCardId);
                         if (card is not null)
@@ -4728,32 +4849,19 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private void RenderShelfSurface(CatalogSnapshot snapshot, bool deferShelfStructure = false)
     {
+        CatalogLayoutChanged();
         var openShelf = _openShelfId is null ? null : snapshot.Shelves.FirstOrDefault(shelf => shelf.Id == _openShelfId);
-        var isSearch = snapshot.IsFlatSearch;
         var isOpen = openShelf is not null;
-        SearchResultsPanel.Visibility = isSearch ? Visibility.Visible : Visibility.Collapsed;
         OpenShelfHeader.Visibility = isOpen ? Visibility.Visible : Visibility.Collapsed;
-        OpenShelfGrid.Visibility = isOpen || isSearch ? Visibility.Visible : Visibility.Collapsed;
-        ShelvesItems.Visibility = isOpen || isSearch ? Visibility.Collapsed : Visibility.Visible;
-        SpotlightPanel.Visibility = isOpen || isSearch || snapshot.Mode == CatalogMode.LiveTv ? Visibility.Collapsed : Visibility.Visible;
+        OpenShelfGrid.Visibility = isOpen ? Visibility.Visible : Visibility.Collapsed;
+        ShelvesItems.Visibility = isOpen ? Visibility.Collapsed : Visibility.Visible;
+        SpotlightPanel.Visibility = isOpen || !string.IsNullOrWhiteSpace(SearchBox.Text) || snapshot.Mode == CatalogMode.LiveTv ? Visibility.Collapsed : Visibility.Visible;
         if (SpotlightPanel.Visibility != Visibility.Visible) CancelSpotlightAsyncWork();
         else UpdateSpotlightArtworkWindow();
-        PagerPanel.Visibility = isOpen || isSearch ? Visibility.Visible : Visibility.Collapsed;
+        PagerPanel.Visibility = isOpen ? Visibility.Visible : Visibility.Collapsed;
         PageSearchPanel.Visibility = Visibility.Collapsed;
 
-        if (isSearch)
-        {
-            SynchronizeRenderedShelves(Array.Empty<CatalogShelf>());
-            var type = TypeForMode(snapshot.Mode);
-            OpenShelfGrid.ItemsSource = snapshot.Page.Items.Select(channel =>
-            {
-                var categoryName = channel.GroupId is { } groupId
-                    ? snapshot.Groups.FirstOrDefault(group => group.Id == groupId)?.DisplayName
-                    : null;
-                return ToCard(channel, type, QualityFromText(categoryName ?? string.Empty), categoryName);
-            }).ToArray();
-        }
-        else if (isOpen)
+        if (isOpen)
         {
             SynchronizeRenderedShelves(snapshot.Shelves);
             OpenShelfTitle.Text = openShelf!.Title;
@@ -4825,6 +4933,7 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private void ShelvesScrollViewer_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs args)
     {
+        CatalogLayoutChanged();
         RecordShelfScrollAndSchedule();
         RevealScrollNavForRecentScroll();
     }
@@ -4942,7 +5051,7 @@ public sealed partial class CatalogLandingPage : UserControl
     {
         if (_pendingInitialShelfCards is not null) return;
         if (_isShuttingDown || generation != Volatile.Read(ref _shelfPreviewLoadGeneration) ||
-            _renderedSnapshot is not { IsFlatSearch: false } snapshot || snapshot.Mode == CatalogMode.MyTvivo ||
+            _renderedSnapshot is not { } snapshot || snapshot.Mode == CatalogMode.MyTvivo ||
             _openShelfId is not null || !_isActive || _account is not { } account ||
             !TryGetVisibleShelfRange(snapshot, out var firstVisible, out var lastVisible))
         {
@@ -5126,7 +5235,7 @@ public sealed partial class CatalogLandingPage : UserControl
         {
             if (_isShuttingDown || generation != Volatile.Read(ref _shelfPreviewLoadGeneration) || _account?.AccountId != account.AccountId ||
                 _activeMode != mode || _openShelfId is not null || !_isActive ||
-                _renderedSnapshot is not { IsFlatSearch: false } current ||
+                _renderedSnapshot is not { } current ||
                 !TryGetVisibleShelfRange(current, out var firstVisible, out var lastVisible))
                 return;
 
@@ -5172,7 +5281,7 @@ public sealed partial class CatalogLandingPage : UserControl
         SynchronizeRenderedShelves(updated.Shelves, preserveDeferredStructure: _deferredShelfStructure is not null);
         updated = updated with { Shelves = ProjectRenderedShelves() };
         _renderedSnapshot = updated;
-        if (_openShelfId is null && !updated.IsFlatSearch)
+        if (_openShelfId is null)
             RenderSpotlight(updated.SpotlightShelves);
         CacheSnapshot(account, updated);
     }
@@ -5205,6 +5314,9 @@ public sealed partial class CatalogLandingPage : UserControl
                 shelf => shelf.Id,
                 (_, refreshed) => refreshed,
                 deferStructuralChanges);
+            if (reconciliation.StructuralChangesDeferred || reconciliation.AddedCount > 0 ||
+                reconciliation.RemovedCount > 0 || reconciliation.ReorderedCount > 0)
+                CatalogLayoutChanged();
             if (reconciliation.StructuralChangesDeferred)
             {
                 if (!preserveDeferredStructure) _deferredShelfStructure = incoming;
@@ -5260,7 +5372,7 @@ public sealed partial class CatalogLandingPage : UserControl
                 Interlocked.Increment(ref _shelfRowInserts);
             }
 
-            if (_renderedSnapshot is { } snapshot && _openShelfId is null && !snapshot.IsFlatSearch)
+            if (_renderedSnapshot is { } snapshot && _openShelfId is null)
                 _renderedSnapshot = snapshot with { Shelves = ProjectRenderedShelves() };
             if (_isActive && _pendingInitialShelfCards is not null)
                 _initialShelfCardsTimer?.Start();
@@ -5332,6 +5444,7 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private async Task OpenShelfAsync(CatalogShelf shelf)
     {
+        EndCatalogHover("page-change");
         CommitDeferredShelfStructure();
         shelf = _renderedShelves.FirstOrDefault(row => row.Id == shelf.Id)?.ToCatalogShelf() ?? shelf;
         CancelShelfPreviewLoads();
@@ -5355,6 +5468,7 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private async void BackToShelves_Click(object sender, RoutedEventArgs args)
     {
+        EndCatalogHover("page-change");
         BrowseContextChanging?.Invoke(this, EventArgs.Empty);
         _openShelfId = null;
         _openShelfType = null;
@@ -5380,6 +5494,7 @@ public sealed partial class CatalogLandingPage : UserControl
             var sameItem = sender is GridView grid && ReferenceEquals(grid, _lastShelfInputGrid) &&
                 ReferenceEquals(card, _lastShelfInputCard);
             var age = sameItem ? Environment.TickCount64 - _lastShelfInputAt : long.MaxValue;
+            EndCatalogHover("activate");
             RaiseChannelSelected(channel, related, string.IsNullOrWhiteSpace(SearchBox.Text) ? "shelf-itemclick" : "search-result",
                 sameItem ? _lastShelfInput : "unknown", sameItem ? _lastShelfKey : "none", "unknown", sameItem, age);
         }
@@ -5392,8 +5507,17 @@ public sealed partial class CatalogLandingPage : UserControl
             return;
 
         gridView.ContainerContentChanging += CatalogCardContainerContentChanging;
+        if (FindShelfScrollViewer(gridView) is { } shelfViewer)
+        {
+            _catalogGridScrollViewers[gridView] = shelfViewer;
+            _shelfViewOffsets[shelfViewer] = (shelfViewer.HorizontalOffset, shelfViewer.VerticalOffset);
+            shelfViewer.ViewChanged += CatalogGridViewChanged;
+        }
+        gridView.SizeChanged += ShelfGrid_SizeChanged;
         gridView.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(ShelfGrid_PointerPressed), true);
         gridView.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(ShelfGrid_ActivationKeyDown), true);
+        gridView.GotFocus += ShelfGrid_GotFocus;
+        gridView.LostFocus += ShelfGrid_LostFocus;
         gridView.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(ShelfGrid_PointerMoved), true);
         gridView.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(ShelfGrid_PointerReleased), true);
         gridView.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler(ShelfGrid_PointerCanceled), true);
@@ -5405,11 +5529,21 @@ public sealed partial class CatalogLandingPage : UserControl
         if (sender is not GridView gridView || !_wiredShelfGrids.Remove(gridView))
             return;
 
+        if (ReferenceEquals(_expandedShelfGrid, gridView) || ReferenceEquals(_shelfCandidateGrid, gridView))
+            EndCatalogHover("unload");
         gridView.ContainerContentChanging -= CatalogCardContainerContentChanging;
+        if (_catalogGridScrollViewers.Remove(gridView, out var shelfViewer))
+        {
+            shelfViewer.ViewChanged -= CatalogGridViewChanged;
+            _shelfViewOffsets.Remove(shelfViewer);
+        }
+        gridView.SizeChanged -= ShelfGrid_SizeChanged;
         ForgetCatalogCardContainers(gridView);
 
         gridView.RemoveHandler(UIElement.PointerPressedEvent, new PointerEventHandler(ShelfGrid_PointerPressed));
         gridView.RemoveHandler(UIElement.KeyDownEvent, new KeyEventHandler(ShelfGrid_ActivationKeyDown));
+        gridView.GotFocus -= ShelfGrid_GotFocus;
+        gridView.LostFocus -= ShelfGrid_LostFocus;
         gridView.RemoveHandler(UIElement.PointerMovedEvent, new PointerEventHandler(ShelfGrid_PointerMoved));
         gridView.RemoveHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(ShelfGrid_PointerReleased));
         gridView.RemoveHandler(UIElement.PointerCanceledEvent, new PointerEventHandler(ShelfGrid_PointerCanceled));
@@ -5425,13 +5559,29 @@ public sealed partial class CatalogLandingPage : UserControl
         using var perfScope = PerfScope.Begin("ContainerContentChanging");
         if (args.InRecycleQueue)
         {
+            if (args.ItemContainer is GridViewItem container)
+            {
+                if (ReferenceEquals(_expandedShelfContainer, container) ||
+                    ReferenceEquals(_shelfCandidateContainer, container) ||
+                    (_hoveredCardElement is { } hovered && ReferenceEquals(CardContainerFor(hovered), container)))
+                    CancelHoverRequest("recycle");
+                if (!ReferenceEquals(sender, OpenShelfGrid)) ResetShelfContainer(container);
+            }
             _liveCatalogCardContainers.Remove(args.ItemContainer);
             _catalogCardContainerOwners.Remove(args.ItemContainer);
         }
         else
         {
+            if (args.ItemContainer is GridViewItem container && !ReferenceEquals(sender, OpenShelfGrid))
+            {
+                if (ReferenceEquals(_expandedShelfContainer, container) &&
+                    !ReferenceEquals(args.Item, _expandedShelfCard)) CancelHoverRequest("recycle");
+                if (!ReferenceEquals(_expandedShelfContainer, container)) ResetShelfContainer(container);
+            }
             _liveCatalogCardContainers.Add(args.ItemContainer);
             if (sender is GridView gridView) _catalogCardContainerOwners[args.ItemContainer] = gridView;
+            if (args.Item is CatalogCard card && args.ItemContainer is FrameworkElement realized)
+                UpdateCardAutomationName(realized, card);
         }
     }
 
@@ -5454,6 +5604,19 @@ public sealed partial class CatalogLandingPage : UserControl
         gridView.LayoutUpdated -= OpenShelfGrid_LayoutUpdated;
         gridView.LayoutUpdated += OpenShelfGrid_LayoutUpdated;
     }
+
+    private void CatalogGridViewChanged(object? sender, ScrollViewerViewChangedEventArgs args)
+    {
+        if (sender is not ScrollViewer viewer) return;
+        var current = (viewer.HorizontalOffset, viewer.VerticalOffset);
+        if (_shelfViewOffsets.TryGetValue(viewer, out var previous) &&
+            (Math.Abs(current.HorizontalOffset - previous.Horizontal) > 0.01 ||
+             Math.Abs(current.VerticalOffset - previous.Vertical) > 0.01))
+            CatalogLayoutChanged();
+        _shelfViewOffsets[viewer] = current;
+    }
+
+    private void ShelfGrid_SizeChanged(object sender, SizeChangedEventArgs args) => CatalogLayoutChanged();
 
     private void OpenShelfGrid_LayoutUpdated(object? sender, object args) => AttachOpenShelfScrollViewer();
 
@@ -5497,6 +5660,7 @@ public sealed partial class CatalogLandingPage : UserControl
         if (sender is not GridView gridView || !args.GetCurrentPoint(gridView).Properties.IsLeftButtonPressed)
             return;
 
+        CancelShelfExpansionCandidate();
         RecordShelfInput(gridView, args.OriginalSource as DependencyObject, "pointer", "none");
 
         var scrollViewer = FindShelfScrollViewer(gridView);
@@ -5519,13 +5683,14 @@ public sealed partial class CatalogLandingPage : UserControl
         {
             var index = _nextInitialShelfCardIndex++;
             if (shelves[index].Cards.Count == 0) continue;
+            CatalogLayoutChanged();
             _renderedShelves[index].Update(shelves[index]);
             break;
         }
         if (_nextInitialShelfCardIndex < shelves.Count) return;
         sender.Stop();
         _pendingInitialShelfCards = null;
-        if (_renderedSnapshot is { } snapshot && _openShelfId is null && !snapshot.IsFlatSearch)
+        if (_renderedSnapshot is { } snapshot && _openShelfId is null)
             _renderedSnapshot = snapshot with { Shelves = ProjectRenderedShelves() };
         if (_renderedSnapshot is { Mode: not CatalogMode.MyTvivo })
             ScheduleShelfViewportUpdate("initial-cards-complete");
@@ -5535,6 +5700,33 @@ public sealed partial class CatalogLandingPage : UserControl
     {
         if (sender is GridView gridView && args.Key is Windows.System.VirtualKey.Enter or Windows.System.VirtualKey.Space)
             RecordShelfInput(gridView, args.OriginalSource as DependencyObject, "keyboard", args.Key.ToString());
+        if (args.Key == Windows.System.VirtualKey.Escape && _expandedShelfCard is not null)
+        {
+            EndCatalogHover("escape");
+            args.Handled = true;
+        }
+    }
+
+    private void ShelfGrid_GotFocus(object sender, RoutedEventArgs args)
+    {
+        if (sender is not GridView gridView || ReferenceEquals(gridView, OpenShelfGrid)) return;
+        var item = CardItemFromSource(args.OriginalSource as DependencyObject, gridView);
+        if (item is null || ShelfCardOf(item) is not { } card) return;
+        var state = args.OriginalSource is UIElement focused ? focused.FocusState : item.FocusState;
+        if (state is FocusState.Keyboard or FocusState.Programmatic)
+            ActivateShelfCard(gridView, item, card, triggeredByFocus: true);
+    }
+
+    private void ShelfGrid_LostFocus(object sender, RoutedEventArgs args)
+    {
+        if (sender is not GridView gridView || !ReferenceEquals(_expandedShelfGrid, gridView)) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (ReferenceEquals(_expandedShelfGrid, gridView) &&
+                FocusManager.GetFocusedElement(XamlRoot) is DependencyObject focused &&
+                ShelfOwnerFor(focused) != gridView)
+                EndCatalogHover("focus-change");
+        });
     }
 
     private void RecordShelfInput(GridView gridView, DependencyObject? source, string input, string key)
@@ -5552,6 +5744,41 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private void ShelfGrid_PointerMoved(object sender, PointerRoutedEventArgs args)
     {
+        if (sender is GridView shelf && !ReferenceEquals(shelf, OpenShelfGrid) &&
+            args.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse)
+        {
+            var position = args.GetCurrentPoint(CatalogPageRoot).Position;
+            var point = new CatalogCardExpansionPolicy.Point(position.X, position.Y);
+            _currentShelfPointerPoint = point;
+            var moved = _lastShelfPointerPoint is { } previous &&
+                CatalogCardExpansionPolicy.IsRealMovement(previous, point, layoutInduced: false);
+            if (moved) _lastShelfPointerPoint = point;
+            else _lastShelfPointerPoint ??= point;
+            if (moved && !args.GetCurrentPoint(shelf).Properties.IsLeftButtonPressed)
+            {
+                if (_shelfPointerNeedsMovement) _shelfPointerNeedsMovement = false;
+                else
+                {
+                    var item = CardItemFromSource(args.OriginalSource as DependencyObject, shelf);
+                    if (item is not null && ShelfCardOf(item) is { } card)
+                    {
+                        if (ReferenceEquals(_expandedShelfContainer, item)) _shelfExpansionLeaveTimer.Stop();
+                        else if (_expandedShelfCard is not null) EndCatalogHover("pointer-move");
+                        else if (!ReferenceEquals(_shelfCandidateContainer, item))
+                        {
+                            CancelShelfExpansionCandidate();
+                            _shelfExpansionCandidate = card;
+                            _shelfCandidateGrid = shelf;
+                            _shelfCandidateContainer = item;
+                            _shelfCandidateGeneration = _shelfExpansionGeneration;
+                            _shelfExpansionDwellTimer.Start();
+                            LaunchDiagnostics.Write("event=card.expand.candidate");
+                        }
+                    }
+                    else CancelShelfExpansionCandidate();
+                }
+            }
+        }
         if (sender is not GridView gridView || !ReferenceEquals(_pressedShelfGrid, gridView) ||
             args.Pointer.PointerId != _shelfPointerId || _pressedShelfScrollViewer is null ||
             !args.GetCurrentPoint(gridView).Properties.IsLeftButtonPressed)
@@ -5565,6 +5792,7 @@ public sealed partial class CatalogLandingPage : UserControl
         {
             _shelfDragStarted = true;
             _draggedShelfGrid = gridView;
+            CatalogLayoutChanged();
         }
 
         var maxOffset = Math.Max(0, _pressedShelfScrollViewer.ExtentWidth - _pressedShelfScrollViewer.ViewportWidth);
@@ -5599,13 +5827,17 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private void ShelfGrid_PointerCanceled(object sender, PointerRoutedEventArgs args)
     {
+        CancelShelfExpansionCandidate();
         if (sender is GridView gridView && ReferenceEquals(_draggedShelfGrid, gridView))
             _draggedShelfGrid = null;
         ResetShelfPointerState(sender as GridView);
     }
 
-    private void ShelfGrid_PointerWheelChanged(object sender, PointerRoutedEventArgs args) =>
+    private void ShelfGrid_PointerWheelChanged(object sender, PointerRoutedEventArgs args)
+    {
+        if (args.GetCurrentPoint(CatalogPageRoot).Properties.MouseWheelDelta != 0) EndCatalogHover("wheel");
         RouteCatalogVerticalWheel(args, "preview");
+    }
 
     private void RouteCatalogVerticalWheel(PointerRoutedEventArgs args, string source)
     {
@@ -5618,7 +5850,11 @@ public sealed partial class CatalogLandingPage : UserControl
         var viewer = source == "preview" || source == "spotlight"
             ? _shelfScrollViewer
             : ActiveVerticalScrollViewer();
-        if (viewer is null || viewer.ScrollableHeight <= 0) return;
+        if (viewer is null || viewer.ScrollableHeight <= 0)
+        {
+            LaunchDiagnostics.Write($"event=catalog.wheel-skip source={source} viewer={(viewer is null ? "null" : "none-scrollable")} scrollableHeight={viewer?.ScrollableHeight ?? -1:0.##}");
+            return;
+        }
 
         var before = viewer.VerticalOffset;
         // A standard wheel notch is 120 units and three system-default lines. Use a 48-DIP
@@ -5690,6 +5926,7 @@ public sealed partial class CatalogLandingPage : UserControl
     private async void SearchBox_TextChanged(object sender, TextChangedEventArgs args)
     {
         if (_suppressSearchChanged || !_isReadyForInteraction) return;
+        EndCatalogHover("search-change");
         CommitDeferredShelfStructure();
         CancelShelfPreviewLoads();
         BrowseContextChanging?.Invoke(this, EventArgs.Empty);
@@ -5706,6 +5943,7 @@ public sealed partial class CatalogLandingPage : UserControl
     {
         CancelShelfPreviewLoads();
         if (!_isReadyForInteraction) return;
+        EndCatalogHover("search-change");
         CommitDeferredShelfStructure();
         _suppressSearchChanged = true;
         try
@@ -5722,76 +5960,6 @@ public sealed partial class CatalogLandingPage : UserControl
         _offset = 0;
         await ShowCachedPageAsync(_activeMode, SearchBox.Text, _selectedGroupId, _offset);
         SearchBox.Focus(FocusState.Programmatic);
-    }
-
-    private bool _searchChipsWired;
-
-    private void SearchChipsToggle_Click(object sender, RoutedEventArgs args)
-    {
-        SearchCategoryChips.MaxRows = SearchCategoryChips.MaxRows == 0 ? 2 : 0;
-        UpdateSearchChipsToggle();
-    }
-
-    private void UpdateSearchChipsToggle()
-    {
-        var expanded = SearchCategoryChips.MaxRows == 0;
-        var hidden = SearchCategoryChips.HiddenCount;
-        SearchChipsToggle.Visibility = expanded || hidden > 0 ? Visibility.Visible : Visibility.Collapsed;
-        SearchChipsToggle.Content = expanded ? "Show fewer" : $"+{hidden} more";
-    }
-
-    private void UpdateSearchCategoryChips(CatalogSnapshot snapshot)
-    {
-        if (!_searchChipsWired)
-        {
-            _searchChipsWired = true;
-            SearchCategoryChips.HiddenCountChanged += (_, _) => UpdateSearchChipsToggle();
-        }
-        SearchCategoryChips.Children.Clear();
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
-        {
-            using var perfScope = PerfScope.Begin("SearchChipsUpdateDispatch");
-            UpdateSearchChipsToggle();
-        });
-        var categories = snapshot.SearchCategoryCounts ?? Array.Empty<SearchCategoryCount>();
-        var allCount = categories.Sum(category => category.MatchCount);
-        AddSearchCategoryChip(string.Empty, "All", allCount, snapshot.SelectedGroupId is null);
-        foreach (var category in categories)
-            AddSearchCategoryChip(category.CategoryId, category.Name, category.MatchCount,
-                snapshot.SelectedGroupId == category.CategoryId);
-    }
-
-    private void AddSearchCategoryChip(string groupId, string name, int count, bool selected)
-    {
-        var label = $"{name} {count}";
-        var button = new Button
-        {
-            Content = label,
-            Tag = groupId,
-            Style = (Style)Application.Current.Resources["AppQuietButtonStyle"],
-            Padding = new Thickness(12, 7, 12, 7),
-            MinHeight = 0,
-        };
-        ApplySearchCategoryChipState(button, selected);
-        AutomationProperties.SetName(button, label);
-        button.Click += SearchCategoryChip_Click;
-        SearchCategoryChips.Children.Add(button);
-    }
-
-    private void ApplySearchCategoryChipState(Button button, bool selected)
-    {
-        button.Background = selected ? ThemeBrush("AppAccentBrush") : ThemeBrush("AppPanelSurfaceBrush");
-        button.Foreground = selected ? ThemeBrush("AppOnAccentBrush") : ThemeBrush("AppTextBrush");
-        button.BorderBrush = selected ? ThemeBrush("AppAccentBrush") : ThemeBrush("AppLineBrush");
-    }
-
-    private async void SearchCategoryChip_Click(object sender, RoutedEventArgs args)
-    {
-        if (sender is not Button { Tag: string groupId } || !_isReadyForInteraction) return;
-        CommitDeferredShelfStructure();
-        _selectedGroupId = string.IsNullOrEmpty(groupId) ? null : groupId;
-        _offset = 0;
-        await ShowCachedPageAsync(_activeMode, SearchBox.Text, _selectedGroupId, _offset);
     }
 
     public DateTimeOffset? LastRefreshAt
@@ -5856,6 +6024,7 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private async void PreviousPage_Click(object sender, RoutedEventArgs args)
     {
+        EndCatalogHover("page-change");
         _offset = Math.Max(0, _offset - PageSize);
         await ShowCachedPageAsync(_activeMode, SearchBox.Text, _selectedGroupId, _offset);
         ResetBrowseScroll();
@@ -5863,6 +6032,7 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private async void NextPage_Click(object sender, RoutedEventArgs args)
     {
+        EndCatalogHover("page-change");
         _offset += PageSize;
         await ShowCachedPageAsync(_activeMode, SearchBox.Text, _selectedGroupId, _offset);
         ResetBrowseScroll();
@@ -6133,6 +6303,7 @@ public sealed partial class CatalogLandingPage : UserControl
         if (target == index || target < 0 || target >= itemCount)
             return;
 
+        if (!isWrappingGrid) EndCatalogHover("focus-change");
         gridView.ScrollIntoView(gridView.Items[target]);
         if (gridView.ContainerFromIndex(target) is Control container)
         {
@@ -6266,8 +6437,6 @@ public sealed partial class CatalogLandingPage : UserControl
             InteractionReadinessChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    private sealed record SearchCategoryCount(string CategoryId, string Name, int MatchCount);
-
     private sealed record CatalogSnapshot(
         CatalogMode Mode,
         IReadOnlyList<ChannelGroup> Groups,
@@ -6276,9 +6445,7 @@ public sealed partial class CatalogLandingPage : UserControl
         CatalogPage Page,
         IReadOnlyList<CatalogShelf> Shelves,
         IReadOnlyList<CatalogShelf>? SpotlightSource = null,
-        IReadOnlyList<SearchCategoryCount>? SearchCategoryCounts = null,
-        bool IsFlatSearch = false,
-        string? SearchFilter = null,
+        string? Filter = null,
         long SpotlightRevision = 0,
         CatalogPageRevision Revision = default)
     {
@@ -6485,6 +6652,10 @@ public sealed partial class CatalogLandingPage : UserControl
         private EpgNowNext? _nowNext;
         private PlaybackProgress? _watchProgress;
         private CatalogMetadata? _hoverMetadata;
+        private bool _shelfExpanded;
+        private bool _shelfFaceLeft;
+        private bool _shelfNarrowViewport;
+        private bool _shelfSummaryResolved = !string.IsNullOrWhiteSpace(channel?.Metadata.GetValueOrDefault("plot"));
         private readonly bool _epgEnabled = epgEnabled;
 
         public string Id { get; } = id;
@@ -6493,6 +6664,25 @@ public sealed partial class CatalogLandingPage : UserControl
         public string? ArtworkUrl { get; private set; } = artworkUrl;
         public double Width { get; } = width;
         public double Height { get; } = height;
+        public bool ShelfIsExpanded => _shelfExpanded;
+        public double ShelfFaceWidth => !_shelfExpanded ? Width : _shelfNarrowViewport
+            ? Width : Tvivo.Core.CatalogCardExpansionPolicy.GetWidths(Width,
+                Tvivo.Core.CatalogCardExpansionPolicy.DefaultGap, double.MaxValue).Expanded;
+        public GridLength ShelfTextSlotWidth => new(_shelfNarrowViewport
+            ? Width : Width + Tvivo.Core.CatalogCardExpansionPolicy.DefaultGap);
+        public GridLength ShelfPosterSlotWidth => new(_shelfNarrowViewport ? 0 : Width);
+        public GridLength ShelfFirstSlotWidth => _shelfFaceLeft ? ShelfTextSlotWidth : ShelfPosterSlotWidth;
+        public GridLength ShelfSecondSlotWidth => _shelfFaceLeft ? ShelfPosterSlotWidth : ShelfTextSlotWidth;
+        public Visibility ShelfPosterVisibility => _shelfNarrowViewport ? Visibility.Collapsed : Visibility.Visible;
+        public int ShelfPosterColumn => _shelfNarrowViewport || !_shelfFaceLeft ? 0 : 1;
+        public int ShelfTextColumn => _shelfFaceLeft && !_shelfNarrowViewport ? 0 : 1;
+        public Visibility ShelfCompactVisibility => _shelfExpanded ? Visibility.Collapsed : Visibility.Visible;
+        public Visibility ShelfExpandedVisibility => _shelfExpanded ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility ShelfVodTextVisibility => Type == CatalogItemType.Live ? Visibility.Collapsed : Visibility.Visible;
+        public string ShelfSummaryText => !string.IsNullOrWhiteSpace(HoverPlot) ? HoverPlot! :
+            _shelfSummaryResolved ? "Summary unavailable" : "Loading summary…";
+        public string ShelfCastText => CatalogHoverTextFormatter.Cast(HoverCast);
+        public Visibility ShelfCastVisibility => string.IsNullOrWhiteSpace(HoverCast) ? Visibility.Collapsed : Visibility.Visible;
         public int SpotlightIndex { get; private set; } = -1;
         public double SpotlightWidth { get; private set; } = 64;
         public double SpotlightPosterWidth => SpotlightExpanded ? (SpotlightWidth >= 600 ? 190 : 164) : SpotlightWidth;
@@ -6628,6 +6818,27 @@ public sealed partial class CatalogLandingPage : UserControl
             : Channel?.Metadata.GetValueOrDefault("cast");
         public bool HasHoverSummary => CatalogHoverTextFormatter.HasSummary(Type, HoverPlot, NowText, NextText);
 
+        // Slice 2 deliberately exposes state without activating it. Shelf activation calls this from slice 3.
+        public void SetShelfExpansion(bool expanded, bool faceLeft = false, bool narrowViewport = false)
+        {
+            if (_shelfExpanded == expanded && _shelfFaceLeft == (expanded && faceLeft) &&
+                _shelfNarrowViewport == (expanded && narrowViewport)) return;
+            _shelfExpanded = expanded;
+            _shelfFaceLeft = expanded && faceLeft;
+            _shelfNarrowViewport = expanded && narrowViewport;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfFaceWidth)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfTextSlotWidth)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfPosterSlotWidth)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfFirstSlotWidth)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfSecondSlotWidth)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfPosterVisibility)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfPosterColumn)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfTextColumn)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfCompactVisibility)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfExpandedVisibility)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfIsExpanded)));
+        }
+
         public void ApplyMetadata(CatalogMetadata metadata)
         {
             if (Channel is null) return;
@@ -6654,6 +6865,7 @@ public sealed partial class CatalogLandingPage : UserControl
         public void SetHoverMetadata(CatalogMetadata? metadata)
         {
             _hoverMetadata = metadata;
+            _shelfSummaryResolved = true;
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(DetailsLine)));
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CardDetailsLine)));
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(FileSizeText)));
@@ -6661,6 +6873,9 @@ public sealed partial class CatalogLandingPage : UserControl
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(DetailsAutomationName)));
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SpotlightSummary)));
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SpotlightDetails)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfSummaryText)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfCastText)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfCastVisibility)));
         }
 
         public void SetSpotlightState(int index, int itemCount, bool expanded, double width, bool isFocusedTabStop,
@@ -6734,6 +6949,9 @@ public sealed partial class CatalogLandingPage : UserControl
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CardDetailsLine)));
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(FileSizeText)));
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CardFileSizeVisibility)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfSummaryText)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfCastText)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ShelfCastVisibility)));
         }
 
         private static string FormatLocalTime(DateTimeOffset utcTime) =>

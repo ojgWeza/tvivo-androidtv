@@ -159,10 +159,10 @@
                                 ToolTipService.ToolTip="{x:Null}">
                             <Button.Flyout>
                                 <MenuFlyout Placement="BottomEdgeAlignedRight">
-                                    <RadioMenuFlyoutItem Text="Most visited" Tag="Visited" GroupName="TopSort" IsChecked="True" Click="TopSortItem_Click" />
+                                    <RadioMenuFlyoutItem Text="Most visited" Tag="Visited" GroupName="TopSort" Click="TopSortItem_Click" />
                                     <RadioMenuFlyoutItem Text="Alphabetical (A-Z)" Tag="AlphabeticalAsc" GroupName="TopSort" Click="TopSortItem_Click" />
                                     <RadioMenuFlyoutItem Text="Alphabetical (Z-A)" Tag="AlphabeticalDesc" GroupName="TopSort" Click="TopSortItem_Click" />
-                                    <RadioMenuFlyoutItem Text="Recently added" Tag="RecentlyAdded" GroupName="TopSort" Click="TopSortItem_Click" />
+                                    <RadioMenuFlyoutItem Text="Recently added" Tag="RecentlyAdded" GroupName="TopSort" IsChecked="True" Click="TopSortItem_Click" />
                                     <RadioMenuFlyoutItem Text="Recently updated" Tag="RecentlyUpdated" GroupName="TopSort" Click="TopSortItem_Click" />
                                 </MenuFlyout>
                             </Button.Flyout>

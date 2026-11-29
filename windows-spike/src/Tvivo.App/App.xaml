@@ -599,8 +599,8 @@
                 <Setter Property="BorderThickness" Value="0" />
             </Style>
             <!-- Catalog card container: the focused card (keyboard/remote) pops forward with an accent
-                 ring; hover gives a smaller lift. Spacing is wider than the overhang of the scaled card
-                 (190 px * 3% per side) so a popped card never covers its neighbour. -->
+                 ring; hover uses the same 1.13 lift. Spacing is wider than the overhang of the scaled card
+                 (190 px * 6.5% per side) so a popped card never covers its neighbour. -->
             <Style x:Key="AppCardGridViewItemStyle" TargetType="GridViewItem">
                 <Setter Property="Padding" Value="0" />
                 <Setter Property="Margin" Value="0,0,14,10" />
@@ -623,8 +623,8 @@
                                         <VisualState x:Name="Normal" />
                                         <VisualState x:Name="PointerOver">
                                             <Storyboard>
-                                                <DoubleAnimation Storyboard.TargetName="CardScale" Storyboard.TargetProperty="ScaleX" To="1.07" Duration="0:0:0.12" />
-                                                <DoubleAnimation Storyboard.TargetName="CardScale" Storyboard.TargetProperty="ScaleY" To="1.07" Duration="0:0:0.12" />
+                                                <DoubleAnimation Storyboard.TargetName="CardScale" Storyboard.TargetProperty="ScaleX" To="1.13" Duration="0:0:0.12" />
+                                                <DoubleAnimation Storyboard.TargetName="CardScale" Storyboard.TargetProperty="ScaleY" To="1.13" Duration="0:0:0.12" />
                                                 <DoubleAnimation Storyboard.TargetName="FocusRing" Storyboard.TargetProperty="Opacity" To="0.9" Duration="0:0:0.12" />
                                             </Storyboard>
                                         </VisualState>
@@ -676,13 +676,64 @@
                     </Setter.Value>
                 </Setter>
             </Style>
+            <!-- Horizontal shelves change their measured item width. Keep their ring steady; the
+                 wrapped opened category retains AppCardGridViewItemStyle and its 1.13 scale. -->
+            <Style x:Key="AppWideShelfGridViewItemStyle" TargetType="GridViewItem">
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="Margin" Value="0,0,14,10" />
+                <Setter Property="MinWidth" Value="0" />
+                <Setter Property="MinHeight" Value="0" />
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                <Setter Property="UseSystemFocusVisuals" Value="False" />
+                <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+                <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="GridViewItem">
+                            <Grid Background="Transparent">
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters><Setter Target="FocusRing.Opacity" Value="0.9" /></VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters><Setter Target="FocusRing.Opacity" Value="0.8" /></VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled" />
+                                    </VisualStateGroup>
+                                    <VisualStateGroup x:Name="FocusStates">
+                                        <VisualState x:Name="Unfocused" />
+                                        <VisualState x:Name="Focused">
+                                            <VisualState.Setters><Setter Target="FocusRing.Opacity" Value="1" /></VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="PointerFocused" />
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                                <ContentPresenter Content="{TemplateBinding Content}"
+                                                  ContentTemplate="{TemplateBinding ContentTemplate}"
+                                                  ContentTransitions="{TemplateBinding ContentTransitions}"
+                                                  HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                  VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"
+                                                  Padding="{TemplateBinding Padding}" />
+                                <Border x:Name="FocusRing" BorderBrush="{ThemeResource AppSelectionRingBrush}"
+                                        BorderThickness="5" CornerRadius="12" Opacity="0" IsHitTestVisible="False">
+                                    <Border BorderBrush="{ThemeResource AppSelectionRingInnerBrush}"
+                                            BorderThickness="2" CornerRadius="7" />
+                                </Border>
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
             <Style x:Key="AppShelfGridViewStyle" TargetType="GridView">
                 <Setter Property="Background" Value="Transparent" />
                 <Setter Property="BorderThickness" Value="0" />
-                <!-- Room for the popped card (scale + ring) so it is not clipped; the negative margin
-                     keeps the first card aligned with the page edge. -->
-                <Setter Property="Padding" Value="8,12,8,14" />
-                <Setter Property="Margin" Value="-8,0,-8,0" />
+                <!-- Room for the nested card and focused-container scales on each side of the viewport;
+                     the negative margin keeps the first card aligned with the page edge. -->
+                <Setter Property="Padding" Value="16,24" />
+                <Setter Property="Margin" Value="-16,0,-16,0" />
                 <Setter Property="SelectionMode" Value="None" />
                 <Setter Property="IsItemClickEnabled" Value="True" />
                 <Setter Property="ItemContainerStyle" Value="{StaticResource AppCardGridViewItemStyle}" />

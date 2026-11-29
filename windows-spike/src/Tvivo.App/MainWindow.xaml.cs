@@ -180,12 +180,15 @@ public sealed partial class MainWindow : Window
     // Cinema mode shows the transport as an overlay that fades out while playing and the mouse is idle.
     private bool _cinemaControlsVisible = true;
     private bool _compactPointerOverControls;
+    private bool _playerChromePointerOver;
+    private bool _playerChromePointerPressed;
     private bool _cinemaPointerMoveDiagnosticWritten;
     private DateTimeOffset _cinemaLastMouseActivityAt = DateTimeOffset.UtcNow;
     private DateTimeOffset _cinemaLastHideAt = DateTimeOffset.MinValue;
     private Windows.Foundation.Point _lastCinemaPointerPosition;
     private bool _hasCinemaPointerPosition;
     private bool _cinemaWindowActive = true;
+    private bool _cinemaPauseShown;
     private WindowStateController.WindowMode _preCinemaWindowMode;
     private FrameworkElement? _preCinemaFocus;
     private DateTimeOffset _lastVideoTapAt;
@@ -290,6 +293,7 @@ public sealed partial class MainWindow : Window
         // Sliders mark pointer presses handled, so listen for handled events too.
         VolumeSlider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(VolumeSlider_PointerPressed), true);
         CompactVolumeSlider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(VolumeSlider_PointerPressed), true);
+        _wheelProbe = new WheelProbe(delta => DispatcherQueue.TryEnqueue(() => { if (_currentPage == ShellPage.Catalog) _catalogLandingPage.ApplyWheelFallback(delta); }));
         _cinemaCursorController = new CinemaCursorController(
             WinRT.Interop.WindowNative.GetWindowHandle(this),
             CursorWake);
@@ -317,10 +321,35 @@ public sealed partial class MainWindow : Window
         if (System.IO.File.Exists(iconPath)) AppWindow.SetIcon(iconPath);
         TitleBarDragRegion.PointerPressed += TitleBarDragRegion_PointerPressed;
         WindowRoot.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(WindowRoot_KeyDown), true);
+        WindowRoot.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler(WindowRoot_PreviewKeyDown), true);
         WindowRoot.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(WindowRoot_PointerWheelInput), true);
+        WindowRoot.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler((_, e) =>
+        {
+            var tick = Environment.TickCount64;
+            if (tick - _lastWindowMoveLogAt < 1000) return;
+            _lastWindowMoveLogAt = tick;
+            var chain = new List<string>();
+            for (DependencyObject? d = e.OriginalSource as DependencyObject; d is not null && chain.Count < 6; d = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(d))
+                chain.Add(d.GetType().Name);
+            var popups = WindowRoot.XamlRoot is { } root
+                ? Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Count : -1;
+            LaunchDiagnostics.Write($"event=window.move chain={string.Join('>', chain)} openPopups={popups} captured={e.Pointer.IsInContact}");
+        }), true);
         CompactChrome.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(CompactChrome_PointerPressed), true);
         CompactChrome.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(CompactChrome_PointerReleased), true);
         CompactChrome.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(CompactChrome_PointerCaptureLost), true);
+        CompactChrome.AddHandler(UIElement.PointerEnteredEvent, new PointerEventHandler(PlayerChrome_PointerEntered), true);
+        CompactChrome.AddHandler(UIElement.PointerExitedEvent, new PointerEventHandler(PlayerChrome_PointerExited), true);
+        CompactChrome.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler(PlayerChrome_PointerCanceled), true);
+        CompactChrome.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(PlayerChrome_PointerPressed), true);
+        CompactChrome.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(PlayerChrome_PointerReleased), true);
+        CompactChrome.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(PlayerChrome_PointerCanceled), true);
+        VlcTransportBar.AddHandler(UIElement.PointerEnteredEvent, new PointerEventHandler(PlayerChrome_PointerEntered), true);
+        VlcTransportBar.AddHandler(UIElement.PointerExitedEvent, new PointerEventHandler(PlayerChrome_PointerExited), true);
+        VlcTransportBar.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler(PlayerChrome_PointerCanceled), true);
+        VlcTransportBar.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(PlayerChrome_PointerPressed), true);
+        VlcTransportBar.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(PlayerChrome_PointerReleased), true);
+        VlcTransportBar.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(PlayerChrome_PointerCanceled), true);
         CompactChrome.GotFocus += CompactChrome_GotFocus;
         CompactDragRegion.SizeChanged += (_, _) => UpdateMiniCaptionRegions();
         WindowRoot.SizeChanged += WindowRoot_SizeChanged;
@@ -474,7 +503,12 @@ public sealed partial class MainWindow : Window
         }
 
         if (_isCinemaMode && _currentPage == ShellPage.Player)
-            ShowCinemaControls();
+        {
+            if (CinemaIdlePolicy.KeyRevealsControls((int)args.Key))
+                ShowCinemaControls("keyboard", resetIdleDeadline: true);
+        }
+        else if (_playerPresentation == PlayerPresentation.Compact && _currentPage == ShellPage.Player)
+            ShowCompactControls("keyboard");
 
         if (args.Key == Windows.System.VirtualKey.Escape && _isCinemaMode && _currentPage == ShellPage.Player)
         {
@@ -515,8 +549,9 @@ public sealed partial class MainWindow : Window
             switch (args.Key)
             {
                 case Windows.System.VirtualKey.Space:
+                    if (editingText) break;
                     if (!_sleepTimerEnded)
-                        PauseButton_Click(sender, new RoutedEventArgs());
+                        TogglePlayback("space");
                     args.Handled = true;
                     break;
                 case Windows.System.VirtualKey.PageUp:
@@ -547,8 +582,54 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    // VK_MEDIA_PLAY_PAUSE has no named VirtualKey member.
+    private const Windows.System.VirtualKey MediaPlayPauseKey = (Windows.System.VirtualKey)0xB3;
+
+    private void WindowRoot_PreviewKeyDown(object sender, KeyRoutedEventArgs args)
+    {
+        var key = args.Key;
+        var focused = FocusManager.GetFocusedElement(WindowRoot.XamlRoot);
+        if (focused is TextBox or PasswordBox or NumberBox) return;
+        if (key is not (Windows.System.VirtualKey.Space or Windows.System.VirtualKey.Enter or
+            MediaPlayPauseKey)) return;
+        if (_currentPage == ShellPage.Player)
+        {
+            if (_isCinemaMode) ShowCinemaControls("keyboard", resetIdleDeadline: true);
+            else if (_playerPresentation == PlayerPresentation.Compact) ShowCompactControls("keyboard");
+        }
+        if (args.KeyStatus.WasKeyDown)
+        {
+            args.Handled = true;
+            return;
+        }
+        if (key == MediaPlayPauseKey)
+        {
+            if (_currentPage == ShellPage.Player && _currentSource is not null)
+                TogglePlayback("media");
+            args.Handled = true;
+        }
+        else if (key == Windows.System.VirtualKey.Space && focused is not Button &&
+                 _currentPage == ShellPage.Player && _currentSource is not null)
+        {
+            TogglePlayback("space");
+            args.Handled = true;
+        }
+    }
+
+    private WheelProbe? _wheelProbe;
+    private long _lastWindowWheelLogAt;
+    private long _lastWindowMoveLogAt;
+
     private void WindowRoot_PointerWheelInput(object sender, PointerRoutedEventArgs args)
     {
+        var tick = Environment.TickCount64;
+        if (tick - _lastWindowWheelLogAt >= 250)
+        {
+            _lastWindowWheelLogAt = tick;
+            var popups = WindowRoot.XamlRoot is { } root
+                ? Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Count : -1;
+            LaunchDiagnostics.Write($"event=window.wheel handled={args.Handled} source={(args.OriginalSource as FrameworkElement)?.GetType().Name} page={_currentPage} openPopups={popups}");
+        }
         if (args.Handled || _currentPage != ShellPage.Player || _currentSource is null) return;
         var delta = args.GetCurrentPoint(null).Properties.MouseWheelDelta;
         if (delta == 0) return;
@@ -790,7 +871,8 @@ public sealed partial class MainWindow : Window
         RefreshAudioSubtitlesButton();
     }
 
-    private bool IsTrackFlyoutOpen => AudioSubtitlesFlyout.IsOpen || CompactAudioSubtitlesFlyout.IsOpen;
+    private bool IsTrackFlyoutOpen => AudioSubtitlesFlyout.IsOpen || CompactAudioSubtitlesFlyout.IsOpen ||
+        PlaybackSpeedFlyout.IsOpen || CompactSpeedFlyout.IsOpen || MorePlayerOptionsFlyout.IsOpen;
 
     private void CompactAudioSubtitlesFlyout_Closed(object? sender, object args)
     {
@@ -4229,11 +4311,14 @@ public sealed partial class MainWindow : Window
     private static string FormatLocalTime(DateTimeOffset utcTime) =>
         utcTime.ToLocalTime().ToString("HH:mm", CultureInfo.CurrentCulture);
 
-    private async void PauseButton_Click(object sender, RoutedEventArgs args)
+    private void PauseButton_Click(object sender, RoutedEventArgs args) => TogglePlayback("button");
+
+    private async void TogglePlayback(string source)
     {
         if (_currentSource is null || _terminalPlaybackFailure) return;
         if (_sleepTimerEnded)
         {
+            LaunchDiagnostics.Write($"event=playback.toggle source={source} intent=Playing");
             _sleepTimerPolicy.ResetAfterManualReplay();
             _sleepTimerEnded = false;
             _sleepTimerStopStarted = false;
@@ -4248,6 +4333,7 @@ public sealed partial class MainWindow : Window
             // A start is still in flight. Space or a click on the video must not restart it: that cancels
             // the open in progress and queues a second one behind the handoff gate.
             var nextIntent = PlaybackInterruptionPolicy.ToggleIntent(_playbackIntent);
+            LaunchDiagnostics.Write($"event=playback.toggle source={source} intent={nextIntent}");
             SetPlaybackIntent(nextIntent, awaitForwardProgress: nextIntent == PlaybackUserIntent.Playing,
                 baselinePosition: _engine.Timeline.PositionMilliseconds);
             LaunchDiagnostics.Write($"event=playback.toggle-deferred intent={nextIntent}");
@@ -4256,6 +4342,7 @@ public sealed partial class MainWindow : Window
         if (!_engine.IsEnded && (_engine.IsPlaying || _engine.IsBuffering || _engine.IsPaused))
         {
             var nextIntent = PlaybackInterruptionPolicy.ToggleIntent(_playbackIntent);
+            LaunchDiagnostics.Write($"event=playback.toggle source={source} intent={nextIntent}");
             SetPlaybackIntent(nextIntent, awaitForwardProgress: nextIntent == PlaybackUserIntent.Playing,
                 baselinePosition: _engine.Timeline.PositionMilliseconds);
             _engine.TogglePause();
@@ -4267,7 +4354,10 @@ public sealed partial class MainWindow : Window
             }
         }
         else
+        {
+            LaunchDiagnostics.Write($"event=playback.toggle source={source} intent=Playing");
             await StartPlaybackAsync(_currentSource, preserveCompact: _playerPresentation == PlayerPresentation.Compact);
+        }
     }
 
     private void SetPlaybackIntent(PlaybackUserIntent intent, bool awaitForwardProgress, long? baselinePosition = null)
@@ -4628,9 +4718,22 @@ public sealed partial class MainWindow : Window
             StopHeldSeek(commit: true, released: false);
         var sessionIsCurrent = _resumeReady && _activePlaybackSessionGeneration == Volatile.Read(ref _playbackSessionGeneration);
         var playbackFailed = sessionIsCurrent && _playbackFailurePolicy.HasFailed(_activePlaybackSessionGeneration);
+        if (_playbackIntent != PlaybackUserIntent.Paused)
+            _cinemaPauseShown = false;
         if (_isCinemaMode)
         {
-            if (_engine.IsPlaying || _engine.IsBuffering)
+            if (IsCinemaUserPaused())
+            {
+                // Show the overlay once when the pause starts, then let it hide so screenshots are clean.
+                if (!_cinemaPauseShown)
+                {
+                    _cinemaPauseShown = true;
+                    ShowCinemaControls("paused", resetIdleDeadline: true);
+                }
+                else if (_cinemaControlsVisible && !_cinemaCursorIdleTimer.IsEnabled)
+                    ScheduleCinemaIdleCheck();
+            }
+            else if (_engine.IsPlaying || _engine.IsBuffering)
             {
                 // Resumed after a pause: start hiding the overlay again.
                 if (_cinemaControlsVisible && !_cinemaCursorIdleTimer.IsEnabled)
@@ -5215,8 +5318,20 @@ public sealed partial class MainWindow : Window
         if (args.WindowActivationState == WindowActivationState.Deactivated)
         {
             _cinemaWindowActive = false;
+            _playerChromePointerOver = false;
+            _playerChromePointerPressed = false;
+            _compactPointerOverControls = false;
             StopHeldSeek(commit: true, released: false);
-            if (_isCinemaMode) StopCinemaCursorIdleTimer(showCursor: true);
+            if (_isCinemaMode)
+            {
+                // A screenshot tool takes focus: a paused picture with hidden controls must stay clean.
+                if (IsCinemaUserPaused() && !_cinemaControlsVisible)
+                {
+                    _cinemaCursorIdleTimer.Stop();
+                    SetCinemaCursorVisible(true);
+                }
+                else StopCinemaCursorIdleTimer(showCursor: true);
+            }
             if (_playerPresentation == PlayerPresentation.Compact && _engine.IsPlaying && !_engine.IsBuffering)
             {
                 _cinemaCursorIdleTimer.Stop();
@@ -5879,6 +5994,9 @@ public sealed partial class MainWindow : Window
         if (presentation == PlayerPresentation.Compact && ReferenceEquals(_engine, _nativeEngine))
             return;
         _playerPresentation = presentation;
+        _playerChromePointerOver = false;
+        _playerChromePointerPressed = false;
+        _compactPointerOverControls = false;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(PlayerPage,
             presentation == PlayerPresentation.Compact ? "Mini player card" : "Player");
         CompactChrome.Visibility = presentation == PlayerPresentation.Compact ? Visibility.Visible : Visibility.Collapsed;
@@ -5984,7 +6102,7 @@ public sealed partial class MainWindow : Window
         timer.Tick += (_, _) =>
         {
             if (IsPlaybackUiActive)
-                PauseButton_Click(this, new RoutedEventArgs());
+                TogglePlayback("video-click");
         };
         return timer;
     }
@@ -5996,6 +6114,8 @@ public sealed partial class MainWindow : Window
 
     private void SetCinemaMode(bool enabled, bool animate = true)
     {
+        _playerChromePointerOver = false;
+        _playerChromePointerPressed = false;
         if (_windowState.IsWindowMini)
         {
             ExitWindowMiniPlayer(expandToPlayer: true, enterCinema: enabled);
@@ -6137,17 +6257,17 @@ public sealed partial class MainWindow : Window
             var idleElapsed = DateTimeOffset.UtcNow - _cinemaLastMouseActivityAt >= CinemaIdlePolicy.HideDelay;
             var compactFlyoutOpen = IsTrackFlyoutOpen || VolumeFlyout.IsOpen || SleepTimerFlyout.IsOpen ||
                 CompactSleepTimerHint.Visibility == Visibility.Visible;
-            var pointerOverChrome = _compactPointerOverControls;
+            var pointerOverChrome = _compactPointerOverControls || _playerChromePointerOver;
             var compactPlaybackActive = _engine.IsPlaying && _playbackIntent == PlaybackUserIntent.Playing &&
                 !_engine.IsEnded && !_terminalPlaybackFailure &&
                 !_playbackFailurePolicy.HasFailed(_activePlaybackSessionGeneration);
             var hidePointer = CompactPointerHidePolicy.ShouldHide(
                 idleElapsed, compactPlaybackActive, _engine.IsBuffering,
-                pointerOverChrome, _compactGeometryGestureActive || _compactVideoPointerActive || _compactWindowDragActive,
+                pointerOverChrome, _compactGeometryGestureActive || _compactVideoPointerActive || _compactWindowDragActive || _playerChromePointerPressed,
                 compactFlyoutOpen || HasCompactKeyboardNavigationFocus());
             var keepVisible = CompactOverlayPolicy.ShouldShow(
                 compactPlaybackActive, _engine.IsBuffering, pointerOverChrome,
-                _compactGeometryGestureActive && !_compactGeometryResize,
+                (_compactGeometryGestureActive && !_compactGeometryResize) || _playerChromePointerPressed,
                 _compactGeometryGestureActive && _compactGeometryResize,
                 idleElapsed) || HasCompactKeyboardNavigationFocus() || compactFlyoutOpen ||
                 _compactVideoPointerActive || _compactWindowDragActive;
@@ -6161,12 +6281,13 @@ public sealed partial class MainWindow : Window
             return;
         }
         var playbackFailed = _playbackFailurePolicy.HasFailed(_activePlaybackSessionGeneration);
-        if (_terminalPlaybackFailure || _playbackIntent != PlaybackUserIntent.Playing || _engine.IsEnded || playbackFailed)
+        var userPaused = IsCinemaUserPaused();
+        if (!userPaused && (_terminalPlaybackFailure || _playbackIntent != PlaybackUserIntent.Playing || _engine.IsEnded || playbackFailed))
         {
             StopCinemaCursorIdleTimer(showCursor: true);
             return;
         }
-        if (!(_engine.IsPlaying || _engine.IsBuffering))
+        if (!userPaused && !(_engine.IsPlaying || _engine.IsBuffering))
         {
             _cinemaCursorIdleTimer.Stop();
             return;
@@ -6175,8 +6296,10 @@ public sealed partial class MainWindow : Window
         var flyoutOpen = IsTrackFlyoutOpen || VolumeFlyout.IsOpen || SleepTimerFlyout.IsOpen ||
             NextEpisodePrompt.Visibility == Visibility.Visible;
         if (!CinemaIdlePolicy.ShouldHideControls(
-                idleFor, isPlaying: true, flyoutOpen: flyoutOpen, dragging: _isDraggingProgress,
-                keyboardInteractionActive: HasCinemaKeyboardInteractionFocus()))
+                idleFor, isPlaying: !userPaused, flyoutOpen: flyoutOpen, dragging: _isDraggingProgress,
+                keyboardInteractionActive: HasCinemaKeyboardInteractionFocus(),
+                pointerOverChrome: _playerChromePointerOver || _playerChromePointerPressed,
+                isUserPaused: userPaused))
         {
             ScheduleCinemaIdleCheck();
             return;
@@ -6200,15 +6323,62 @@ public sealed partial class MainWindow : Window
         if (resetIdleDeadline) _cinemaLastMouseActivityAt = DateTimeOffset.UtcNow;
         SetCinemaControlsVisible(true);
         SetCinemaCursorVisible(true);
-        if (_engine.IsPlaying || _engine.IsBuffering) ScheduleCinemaIdleCheck();
+        if (_engine.IsPlaying || _engine.IsBuffering || IsCinemaUserPaused()) ScheduleCinemaIdleCheck();
         else _cinemaCursorIdleTimer.Stop();
+    }
+
+    private bool IsCinemaUserPaused() =>
+        _playbackIntent == PlaybackUserIntent.Paused && _engine.IsPaused && !_engine.IsEnded &&
+        !_sleepTimerEnded && !_terminalPlaybackFailure &&
+        !_playbackFailurePolicy.HasFailed(_activePlaybackSessionGeneration);
+
+    private void PlayerChrome_PointerEntered(object sender, PointerRoutedEventArgs args)
+    {
+        _playerChromePointerOver = true;
+        if (_playerPresentation == PlayerPresentation.Compact) _compactPointerOverControls = true;
+        if (_isCinemaMode) ShowCinemaControls("chrome-enter", resetIdleDeadline: true);
+        else if (_playerPresentation == PlayerPresentation.Compact) ShowCompactControls("chrome-enter");
+    }
+
+    private void PlayerChrome_PointerExited(object sender, PointerRoutedEventArgs args)
+    {
+        _playerChromePointerOver = false;
+        _compactPointerOverControls = false;
+        if (!_playerChromePointerPressed && _isCinemaMode) ScheduleCinemaIdleCheck();
+        else if (_playerPresentation == PlayerPresentation.Compact) ShowCompactControls("chrome-exit");
+    }
+
+    private void PlayerChrome_PointerPressed(object sender, PointerRoutedEventArgs args)
+    {
+        _playerChromePointerOver = true;
+        _playerChromePointerPressed = true;
+        if (_playerPresentation == PlayerPresentation.Compact) _compactPointerOverControls = true;
+        if (_isCinemaMode) ShowCinemaControls("chrome-press", resetIdleDeadline: true);
+        else if (_playerPresentation == PlayerPresentation.Compact) ShowCompactControls("chrome-press");
+    }
+
+    private void PlayerChrome_PointerReleased(object sender, PointerRoutedEventArgs args)
+    {
+        _playerChromePointerPressed = false;
+        _cinemaLastMouseActivityAt = DateTimeOffset.UtcNow;
+        if (_isCinemaMode) ScheduleCinemaIdleCheck();
+        else if (_playerPresentation == PlayerPresentation.Compact) ShowCompactControls("chrome-release");
+    }
+
+    private void PlayerChrome_PointerCanceled(object sender, PointerRoutedEventArgs args)
+    {
+        _playerChromePointerPressed = false;
+        _playerChromePointerOver = false;
+        _compactPointerOverControls = false;
+        if (_isCinemaMode) ScheduleCinemaIdleCheck();
+        else if (_playerPresentation == PlayerPresentation.Compact) ShowCompactControls("chrome-canceled");
     }
 
     private void ScheduleCinemaIdleCheck()
     {
         _cinemaCursorIdleTimer.Stop();
         if (!_isCinemaMode || _currentPage != ShellPage.Player || !_cinemaWindowActive || _isClosing || _terminalPlaybackFailure ||
-            !(_engine.IsPlaying || _engine.IsBuffering)) return;
+            !(_engine.IsPlaying || _engine.IsBuffering || IsCinemaUserPaused())) return;
 
         var remaining = CinemaIdlePolicy.HideDelay - (DateTimeOffset.UtcNow - _cinemaLastMouseActivityAt);
         _cinemaCursorIdleTimer.Interval = remaining > TimeSpan.Zero

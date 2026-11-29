@@ -31,7 +31,7 @@
 | [`GetAllChannels`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L685) | CALL | `Pages/CatalogLandingPage.xaml.cs` | [`GetAllChannels`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L685) | — | — | — |
 | [`GetArtworkFirstPreview`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L601) | CALL | `Pages/CatalogLandingPage.xaml.cs` | [`GetArtworkFirstPreview`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L601) | — | — | — |
 | [`GetCategoryChannelIds`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L586) | CALL | `MainWindow.xaml.cs`<br>`PlayerCategoryBrowser.cs` | [`GetCategoryChannelIds`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L586) | `GetCategoryChannelIds` | _direct SQL, see §7_ | `items` |
-| [`GetCategoryMatchCounts`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L669) | CALL | `Pages/CatalogLandingPage.xaml.cs` | [`GetCategoryMatchCounts`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L669) | `GetCategoryMatchCounts` | _direct SQL, see §7_ | `items` |
+| [`GetCategoryMatchCounts`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L669) | CALL | — ⚠️ | [`GetCategoryMatchCounts`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L669) | `GetCategoryMatchCounts` | _direct SQL, see §7_ | `items` |
 | [`GetCategoryShelfDescriptors`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L549) | CALL | `Pages/AccountPage.xaml.cs`<br>`Pages/CatalogLandingPage.xaml.cs` | [`GetCategoryShelfDescriptors`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L549) | `GetCategoryShelfDescriptors` | — | `categories`<br>`items` |
 | [`GetChannel`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L618) | CALL | `MainWindow.xaml.cs`<br>`Pages/CatalogLandingPage.xaml.cs`<br>`PlayerCategoryBrowser.cs` | [`GetChannel`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L618) | `GetChannel` | _direct SQL, see §7_ | `items` |
 | [`GetChannels`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L582) | CALL | `Pages/CatalogLandingPage.xaml.cs` | [`GetChannels`](src/Tvivo.Infrastructure/SqliteCatalogRepository.cs#L582) | `GetChannels` | _direct SQL, see §7_ | `items` |
@@ -98,6 +98,7 @@ Dead endpoint, or called by a host page / another consumer outside this repo.
 - `CatalogPage` (CALL)
 - `Dispose` (CALL)
 - `For` (CALL)
+- `GetCategoryMatchCounts` (CALL)
 - `GetSpotlightCandidates` (CALL)
 - `GetSpotlightCategoryCandidates` (CALL)
 - `GetSpotlightRecentlyAddedCandidates` (CALL)
@@ -187,4 +188,4 @@ Reverse index over each backend method's own inline SQL (there is no separate pr
 
 ---
 
-Indexed 59 routes · 59 backend methods · 40 procs · 9 tables · 20 frontend files · 0 SQL files.
+Indexed 59 routes · 59 backend methods · 40 procs · 9 tables · 21 frontend files · 0 SQL files.
