@@ -76,7 +76,8 @@ class DownloadsNavigationComposeTest {
         }
         compose.onNodeWithTag("shell-MyTvivo").assertExists().assertHeightIsAtLeast(48.dp)
         compose.onNodeWithTag("shell-MyTvivo").assertContentDescriptionEquals("For You")
-        compose.onNodeWithText("For You").assertDoesNotExist()
+        // This text is the top-bar page title, not a label inside the icon-only nav item.
+        compose.onNodeWithText("For You").assertExists()
     }
 
     @Test fun tabletShowsDownloadsDestinationAndSelectedState() {

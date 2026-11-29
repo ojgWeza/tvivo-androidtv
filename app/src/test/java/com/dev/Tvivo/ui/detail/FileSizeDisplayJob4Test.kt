@@ -28,7 +28,8 @@ class FileSizeDisplayJob4Test {
         assertEquals("999.0 MB", FileSizeFormatter.format(999_000_000L, Locale.US))
         assertEquals("1.0 GB", FileSizeFormatter.format(1_000_000_000L, Locale.US))
         assertEquals("850.0 MB", FileSizeFormatter.format(850_000_000L, Locale.US))
-        assertEquals("١٫٤ GB", FileSizeFormatter.format(1_400_000_000L, Locale("ar")))
+        assertEquals("\u200F\u202A١٫٤ GB\u202C\u200F",
+            FileSizeFormatter.format(1_400_000_000L, Locale("ar")))
         assertTrue(FileSizeFormatter.format(155_000_000L, Locale("ar"))!!.any {
             Character.getDirectionality(it) == Character.DIRECTIONALITY_LEFT_TO_RIGHT_ISOLATE ||
                 Character.getDirectionality(it) == Character.DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING ||
