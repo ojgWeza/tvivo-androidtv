@@ -216,6 +216,12 @@
                                            FontSize="16" FontWeight="SemiBold" MaxLines="2" TextWrapping="Wrap"
                                            TextTrimming="CharacterEllipsis" />
                             </Border>
+                            <!-- Watch progress belongs to the poster, as on the compact card; under the text it read as a scrollbar. -->
+                            <ProgressBar Value="{Binding WatchProgressValue}" Maximum="100" Height="3" MinHeight="3" Padding="0"
+                                         VerticalAlignment="Bottom" Margin="10,0,10,5" IsHitTestVisible="False"
+                                         Visibility="{Binding WatchProgressVisibility}"
+                                         Foreground="{ThemeResource AppAccentBrush}" Background="{ThemeResource AppLineBrush}"
+                                         AutomationProperties.Name="{Binding WatchProgressAutomationName}" />
                         </Grid>
                         <Grid Grid.Column="{Binding ShelfTextColumn}" Padding="12,10" RowSpacing="4"
                               Background="{ThemeResource AppPanelSurfaceBrush}" FlowDirection="LeftToRight">
@@ -259,10 +265,6 @@
                                            Foreground="{ThemeResource AppMutedTextBrush}" FontSize="14" MaxLines="3"
                                            TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
-                            <ProgressBar Grid.Row="3" VerticalAlignment="Bottom" Value="{Binding WatchProgressValue}"
-                                         Maximum="100" Height="3" Padding="0" Visibility="{Binding WatchProgressVisibility}"
-                                         Foreground="{ThemeResource AppAccentBrush}" Background="{ThemeResource AppLineBrush}"
-                                         IsHitTestVisible="False" />
                         </Grid>
                     </Grid>
                 </Border>
@@ -403,9 +405,12 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <Button Content="All categories"
-                                Style="{StaticResource AppQuietButtonStyle}"
-                                Click="BackToShelves_Click" />
+                        <Button Style="{StaticResource AppQuietButtonStyle}"
+                                MinWidth="44" MinHeight="44"
+                                AutomationProperties.Name="All categories"
+                                Click="BackToShelves_Click">
+                            <FontIcon Glyph="&#xE72B;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="18" />
+                        </Button>
                         <StackPanel Grid.Column="1" Spacing="4">
                             <TextBlock x:Name="OpenShelfTitle"
                                        Foreground="{ThemeResource AppTextBrush}"
@@ -680,14 +685,15 @@
                         </GridView.ItemContainerTransitions>
                     </GridView>
 
-                    <!-- Scroll helper: jump to top / page up / page down / bottom, sitting in the page's right padding. -->
-                    <Button x:Name="ScrollNavRevealButton" Grid.Row="1" Content="&#xE712;"
+                    <!-- Scroll helper: jump to top / page up / page down / bottom, sitting in the page's right padding.
+                         The handle is invisible (still hoverable and tabbable); it shows only under keyboard focus. -->
+                    <Button x:Name="ScrollNavRevealButton" Grid.Row="1" Content="&#xE712;" Opacity="0"
                             FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Width="40" Height="44" Padding="0"
                             HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,-48,0"
                             Style="{StaticResource AppIconButtonStyle}" Click="ScrollNavRevealButton_Click"
                             PointerEntered="ScrollNavRevealButton_PointerEntered" PointerExited="ScrollNavRevealButton_PointerExited"
                             GotFocus="ScrollNavRevealButton_GotFocus" LostFocus="ScrollNavRevealButton_LostFocus"
-                            ToolTipService.ToolTip="Show page scroll controls" AutomationProperties.Name="Show page scroll controls"
+                            AutomationProperties.Name="Show page scroll controls"
                             AutomationProperties.AutomationId="ScrollNavRevealButton" />
                     <StackPanel x:Name="ScrollNavPanel" PointerEntered="ScrollNavPanel_PointerEntered"
                                 PointerExited="ScrollNavPanel_PointerExited" GotFocus="ScrollNavPanel_GotFocus" LostFocus="ScrollNavPanel_LostFocus"

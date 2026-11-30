@@ -38,6 +38,16 @@ public sealed class CatalogCardExpansionPolicyTests
     }
 
     [Fact]
+    public void Open_grid_caps_extra_to_cell_plus_gap_and_requires_readable_slot()
+    {
+        Assert.Equal(204, CatalogCardExpansionPolicy.OpenGridExtra(190, 14, 500));
+        Assert.Equal(170, CatalogCardExpansionPolicy.OpenGridExtra(190, 14, 170));
+        Assert.Equal(0, CatalogCardExpansionPolicy.OpenGridExtra(190, 14, 149));
+        Assert.True(CatalogCardExpansionPolicy.SameVisualRow(10, 300, 20, 300));
+        Assert.False(CatalogCardExpansionPolicy.SameVisualRow(10, 300, 50, 300));
+    }
+
+    [Fact]
     public void Dwell_leave_grace_and_pointer_hysteresis_have_expected_thresholds()
     {
         Assert.False(CatalogCardExpansionPolicy.DwellElapsed(TimeSpan.Zero, TimeSpan.FromMilliseconds(299)));

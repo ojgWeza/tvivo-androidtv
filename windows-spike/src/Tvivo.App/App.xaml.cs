@@ -42,8 +42,14 @@ public partial class App : Application
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
         ConfigureXamlDiagnostics();
         InitializeComponent();
+        // Interface-thread failures fail fast inside XAML and never reach the AppDomain handler,
+        // so without this a crash leaves nothing in the log. The crash itself is not suppressed.
+        UnhandledException += OnXamlUnhandledException;
         LaunchDiagnostics.Write("App XAML initialized");
     }
+
+    private void OnXamlUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs args) =>
+        LaunchDiagnostics.WriteXamlFailure(args.Message, args.Exception);
 
     private void ConfigureXamlDiagnostics()
     {
@@ -275,6 +281,19 @@ internal static class LaunchDiagnostics
     {
         var label = Scrubber.HasActiveSecrets ? message : "Exception before account registration";
         Write($"{label}: {exception.GetType().Name} (message omitted)");
+    }
+
+    public static void WriteXamlFailure(string? message, Exception? exception)
+    {
+        // The text is kept only once the scrubber knows the account secrets; addresses are always removed.
+        var text = !Scrubber.HasActiveSecrets ? "(message omitted)" :
+            System.Text.RegularExpressions.Regex.Replace(message ?? string.Empty, @"[a-zA-Z]+://\S+", "<url>")
+                .ReplaceLineEndings(" | ");
+        if (text.Length > 800) text = text[..800];
+        Write($"event=crash.xaml type={exception?.GetType().Name ?? "unknown"} hresult=0x{exception?.HResult ?? 0:X8} message={text}");
+        var stack = exception?.StackTrace?.ReplaceLineEndings(" | ");
+        if (!string.IsNullOrWhiteSpace(stack) && Scrubber.HasActiveSecrets)
+            Write($"event=crash.xaml.stack {(stack.Length > 1500 ? stack[..1500] : stack)}");
     }
 
     public static void WriteExceptionDetails(string message, Exception exception)

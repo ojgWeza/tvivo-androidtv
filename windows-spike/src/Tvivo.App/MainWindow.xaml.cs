@@ -1307,6 +1307,7 @@ public sealed partial class MainWindow : Window
     {
         var returningFromPlayer = _currentPage == ShellPage.Player;
         var generation = Interlocked.Increment(ref _catalogRequestGeneration);
+        LaunchDiagnostics.Write($"event=nav.click target={mode} from={_catalogLandingPage.ActiveMode} page={_currentPage}");
         TraceBackTransition($"show-catalog-start mode={mode} fromPlayer={returningFromPlayer} generation={generation}");
         ShowPage(ShellPage.Catalog, updateTopNavigation: false);
         TraceBackTransition($"show-catalog-after-showpage catalog={CatalogPageArea.Visibility} player={PlayerPage.Visibility}");
