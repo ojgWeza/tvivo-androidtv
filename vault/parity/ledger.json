@@ -1097,6 +1097,40 @@
         "app/src/main/java/com/dev/Tvivo/auth/LoginViewModel.kt",
         "app/src/test/java/com/dev/Tvivo/auth/LoginViewModelTest.kt"
       ]
+    },
+    {
+      "id": "W-SPEED-STOP-OFF-UI",
+      "title": "Release a stopped player off the UI thread and make the next start wait for it; create the second engine only when needed; reuse the saved page on Back; index recently-added reads",
+      "type": "fix",
+      "origin": "windows",
+      "status": {
+        "android": "PARTIAL",
+        "winui": "HAS",
+        "tv": "PARTIAL"
+      },
+      "links": [
+        "4cd4dd3",
+        "windows-spike/src/Tvivo.Playback/WindowsPlaybackEngine.cs",
+        "windows-spike/src/Tvivo.Infrastructure/SqliteCatalogRepository.cs",
+        "windows-spike/tests/Tvivo.Infrastructure.Tests/CatalogReadBenchmark.cs"
+      ],
+      "notes": "Android and TV NOT CHECKED: PARTIAL is a placeholder until verified. WinUI: unit tests 2026-11-30 (App 40, Core 613, Playback 20, Infrastructure 250), live Debug timings mostly 1-3 samples, owner tried the build and said it works. The original slow stop did not recur; seeking, subtitles, sleep timer and engine fallback not run."
+    },
+    {
+      "id": "W-CARD-WIDEN-IN-PLACE",
+      "title": "Opened-folder cards widen in place on hover without a popup; instant All categories; calmer catalog chrome",
+      "type": "ux-perk",
+      "origin": "windows",
+      "status": {
+        "android": "PARTIAL",
+        "winui": "HAS",
+        "tv": "PARTIAL"
+      },
+      "links": [
+        "ed8d73e",
+        "windows-spike/src/Tvivo.App/Pages/CatalogLandingPage.xaml.cs"
+      ],
+      "notes": "Android and TV NOT CHECKED: PARTIAL is a placeholder until verified, and pointer hover may not apply there. WinUI: widening seen live with five cards in a row. A XAML crash was seen once before this commit; its root cause is unknown."
     }
   ]
 }
