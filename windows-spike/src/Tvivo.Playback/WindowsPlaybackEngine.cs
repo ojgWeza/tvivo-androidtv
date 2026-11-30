@@ -49,13 +49,15 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
     private CancellationTokenSource? _trackProbeCancellation;
     private PlaybackTrackSnapshot _tracks = PlaybackTrackSnapshot.Unresolved;
     private bool _defaultSubtitleApplied;
-    private Task _abandonedCleanupTask = Task.CompletedTask;
+    private Task _releaseTask = Task.CompletedTask;
+    private bool _releaseFailed;
     private int _volumePercent = 100;
     private bool _isMuted;
     private bool _disposed;
     private bool _liveTimeshiftConfigured;
     private Stopwatch? _attemptClock;
     private AttemptWarningRing? _warnings;
+    private AttemptWarningRing? _releasingWarnings;
     private volatile bool _missingDecoderLogged;
     private volatile bool _forbiddenLogged;
     private volatile bool _notFoundLogged;
@@ -223,9 +225,10 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            await _abandonedCleanupTask.WaitAsync(cancellationToken).ConfigureAwait(true);
-            _abandonedCleanupTask = Task.CompletedTask;
-            StopCore(_currentSession);
+            await _releaseTask.WaitAsync(cancellationToken).ConfigureAwait(true);
+            await StopCore(_currentSession).WaitAsync(cancellationToken).ConfigureAwait(true);
+            if (_releaseFailed)
+                return PlaybackAttemptResult.HostFailure;
             cancellationToken.ThrowIfCancellationRequested();
 
             LibVLC libVlc;
@@ -391,20 +394,20 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
                     }
                     else
                     {
-                        StopCore(session, result == PlaybackAttemptResult.Cancelled ? "user-cancelled" : result == PlaybackAttemptResult.Timeout ? "timeout" : "error");
+                        await StopCore(session, result == PlaybackAttemptResult.Cancelled ? "user-cancelled" : result == PlaybackAttemptResult.Timeout ? "timeout" : "error").ConfigureAwait(true);
                     }
                 }
                 return result;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                StopCore(session, "user-cancelled");
+                await StopCore(session, "user-cancelled").ConfigureAwait(true);
                 return PlaybackAttemptResult.Cancelled;
             }
             catch (Exception exception)
             {
                 Log($"Playback startup failed: {exception.GetType().Name} (HRESULT 0x{exception.HResult:X8}).");
-                StopCore(session, "error");
+                await StopCore(session, "error").ConfigureAwait(true);
                 return PlaybackAttemptResult.HostFailure;
             }
         }
@@ -421,9 +424,7 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             cancellationToken.ThrowIfCancellationRequested();
-            StopCore(session);
-            await _abandonedCleanupTask.WaitAsync(cancellationToken).ConfigureAwait(true);
-            _abandonedCleanupTask = Task.CompletedTask;
+            await StopCore(session).WaitAsync(cancellationToken).ConfigureAwait(true);
         }
         finally
         {
@@ -436,8 +437,9 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
         if (_disposed)
             return;
 
-        // Synchronous disposal is retained for non-UI callers and must never wait
-        // behind an async StartAsync/StopAsync continuation.
+        // Native release can need the WinUI dispatcher to pump. Never wait for it there.
+        if (_view?.DispatcherQueue?.HasThreadAccess == true || _player is not null || !_releaseTask.IsCompleted)
+            throw new InvalidOperationException("Use DisposeAsync on the owning dispatcher while playback is active.");
         if (!_gate.Wait(0))
             throw new InvalidOperationException("DisposeAsync must be used while playback is in flight.");
 
@@ -446,8 +448,6 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
             if (_disposed)
                 return;
 
-            StopCore(_currentSession);
-            _abandonedCleanupTask.GetAwaiter().GetResult();
             lock (_lifecycleLock)
             {
                 if (_libVlc is { } libVlc) libVlc.Log -= OnLibVlcLog;
@@ -472,9 +472,7 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
             if (_disposed)
                 return;
 
-            StopCore(_currentSession);
-            await _abandonedCleanupTask.ConfigureAwait(true);
-            _abandonedCleanupTask = Task.CompletedTask;
+            await StopCore(_currentSession).ConfigureAwait(true);
             LibVLCSharp.Shared.LibVLC? toRelease;
             lock (_lifecycleLock)
             {
@@ -559,6 +557,7 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
             _media = null;
             _handlers = null;
             _currentSession = null;
+            _liveTimeshiftConfigured = false;
         }
         CancelTrackProbe();
         lock (_trackSync)
@@ -567,25 +566,17 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
             _defaultSubtitleApplied = false;
         }
         handlers.Invalidate();
-        DetachPlayerHandlers(player, handlers);
-        DetachPlayerFromView();
-        EmitPhase("stop");
-
-        _abandonedCleanupTask = playTask.ContinueWith(_ =>
-        {
-            try { player.Stop(); }
-            catch (Exception exception) { Log($"Timed-out player stop failed during deferred cleanup. {exception.GetType().Name}"); }
-            finally
-            {
-                try { player.Dispose(); }
-                catch (Exception exception) { Log($"Timed-out player dispose failed during deferred cleanup. {exception.GetType().Name}"); }
-                try { media.Dispose(); }
-                catch (Exception exception) { Log($"Timed-out media dispose failed during deferred cleanup. {exception.GetType().Name}"); }
-                CleanupTimeshiftFiles();
-                FlushWarnings();
-                LifecycleEvent?.Invoke($"event=playback.engine.release engine=LibVLC reason={reason} path=deferred callbacks=detached surface=detach-requested player=dispose-attempted media=dispose-attempted");
-            }
-        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        try { DetachPlayerHandlers(player, handlers); }
+        catch (Exception exception) { RecordReleaseSetupError("handlers", exception); }
+        try { DetachPlayerFromView(); }
+        catch (Exception exception) { RecordReleaseSetupError("surface", exception); }
+        try { EmitPhase("stop"); }
+        catch (Exception exception) { RecordReleaseSetupError("phase", exception); }
+        var warnings = Interlocked.Exchange(ref _warnings, null);
+        Volatile.Write(ref _releasingWarnings, warnings);
+        var clock = _attemptClock;
+        _attemptClock = null;
+        _releaseTask = ReleaseNativeAsync(player, media, reason, "deferred", warnings, clock, playTask);
     }
 
     private void DetachPlayerFromView()
@@ -631,7 +622,7 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
                     handlers.Completion.TrySetResult(PlaybackAttemptResult.NotFound);
                 }
             }
-            Volatile.Read(ref _warnings)?.Enqueue($"level={args.Level} module={args.Module} message={args.Message}");
+            (Volatile.Read(ref _warnings) ?? Volatile.Read(ref _releasingWarnings))?.Enqueue($"level={args.Level} module={args.Module} message={args.Message}");
         }
     }
 
@@ -672,10 +663,29 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
     private void FlushWarnings()
     {
         var ring = Interlocked.Exchange(ref _warnings, null);
-        if (ring is not null)
-            foreach (var line in ring.Drain()) LifecycleEvent?.Invoke($"event=playback.vlc.warning {line}");
-        if (_attemptClock is not null) EmitPhase("release-complete");
+        var clock = _attemptClock;
         _attemptClock = null;
+        FlushWarnings(ring, clock);
+    }
+
+    private void FlushWarnings(AttemptWarningRing? ring, Stopwatch? clock, bool released = true)
+    {
+        if (ring is not null)
+            foreach (var line in ring.Drain()) TryEmitLifecycleEvent($"event=playback.vlc.warning {line}");
+        if (clock is not null)
+            TryEmitLifecycleEvent($"event=playback.phase engine=LibVLC phase={(released ? "release-complete" : "release-failed")} elapsedMs={clock.ElapsedMilliseconds} httpStatus={ring?.HttpStatus?.ToString() ?? "unknown"} redirect=unknown");
+    }
+
+    private void TryEmitLifecycleEvent(string message)
+    {
+        try { LifecycleEvent?.Invoke(message); }
+        catch (Exception exception) { LogRelease($"event=playback.release.listener-error error={exception.GetType().Name}"); }
+    }
+
+    private static void LogRelease(string message)
+    {
+        try { Log(message); }
+        catch (Exception) { } // A broken diagnostic sink must not fault an unawaited release task.
     }
 
     private string? PrepareLiveTimeshift(StreamKind kind)
@@ -782,14 +792,14 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
         }
     }
 
-    private void StopCore(PlaybackSessionToken? session, string? reason = null)
+    private Task StopCore(PlaybackSessionToken? session, string? reason = null)
     {
         if (session is not null)
         {
             lock (_trackSync)
             {
                 if (_currentSession != session)
-                    return;
+                    return _releaseTask;
             }
         }
 
@@ -819,43 +829,107 @@ public sealed class VlcPlaybackEngine : IPlaybackEngine, IPlaybackRateEngine, IT
         }
 
         if (player is null)
-        {
-            CleanupTimeshiftFiles();
-            FlushWarnings();
-            return;
-        }
-        reason ??= player.State == VLCState.Ended ? "completed" : "user-cancelled";
-        EmitPhase("stop");
-
-        if (currentSession is { } token)
-            PublishState(token, VlcPlaybackState.Stopping);
-
-        if (handlers is not null)
-        {
-            handlers.Invalidate();
-            DetachPlayerHandlers(player, handlers);
-        }
-
-        DetachPlayerFromView();
-        if (hadLiveTimeshift)
-            EmitPlaybackSample("stop_before", player);
+            return _releaseTask;
+        handlers?.Invalidate();
         try
         {
-            player.Stop();
-            if (hadLiveTimeshift)
-                EmitPlaybackSample("stop", player);
+            reason ??= player.State == VLCState.Ended ? "completed" : "user-cancelled";
+            EmitPhase("stop");
+            if (currentSession is { } token)
+                PublishState(token, VlcPlaybackState.Stopping);
+        }
+        catch (Exception exception) { RecordReleaseSetupError("state", exception); }
+        if (handlers is not null)
+        {
+            try { DetachPlayerHandlers(player, handlers); }
+            catch (Exception exception) { RecordReleaseSetupError("handlers", exception); }
+        }
+        try { DetachPlayerFromView(); }
+        catch (Exception exception) { RecordReleaseSetupError("surface", exception); }
+        if (hadLiveTimeshift)
+        {
+            try { EmitPlaybackSample("stop_before", player); }
+            catch (Exception exception) { RecordReleaseSetupError("sample", exception); }
+        }
+        var warnings = Interlocked.Exchange(ref _warnings, null);
+        Volatile.Write(ref _releasingWarnings, warnings);
+        var clock = _attemptClock;
+        _attemptClock = null;
+        _releaseTask = ReleaseNativeAsync(player, media, reason ?? "user-cancelled", "deferred", warnings, clock);
+        return _releaseTask;
+    }
+
+    private void RecordReleaseSetupError(string phase, Exception exception)
+    {
+        // Setup/diagnostic steps do not decide whether the connection was released; the native stop and dispose do.
+        LogRelease($"event=playback.release.error phase={phase} error={exception.GetType().Name}");
+    }
+
+    private async Task ReleaseNativeAsync(MediaPlayer player, Media? media, string reason, string path,
+        AttemptWarningRing? warnings, Stopwatch? clock, Task? playTask = null)
+    {
+        try
+        {
+            if (playTask is not null)
+            {
+                try { await playTask.ConfigureAwait(true); }
+                catch (Exception exception) { LogRelease($"event=playback.release.play-error error={exception.GetType().Name}"); }
+            }
+
+            var ownerThread = Environment.CurrentManagedThreadId;
+            var result = await Task.Run(() =>
+            {
+                var errors = new List<string>();
+                var started = Stopwatch.GetTimestamp();
+                try { player.Stop(); }
+                catch (Exception exception) { errors.Add($"stop:{exception.GetType().Name}"); }
+                var stopMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                started = Stopwatch.GetTimestamp();
+                try { player.Dispose(); }
+                catch (Exception exception) { errors.Add($"dispose:{exception.GetType().Name}"); }
+                var disposeMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                started = Stopwatch.GetTimestamp();
+                try { media?.Dispose(); }
+                catch (Exception exception) { errors.Add($"media:{exception.GetType().Name}"); }
+                var mediaMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                started = Stopwatch.GetTimestamp();
+                CleanupTimeshiftFiles();
+                var cleanupMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                return (stopMs, disposeMs, mediaMs, cleanupMs,
+                    onUiThread: Environment.CurrentManagedThreadId == ownerThread, errors);
+            }).ConfigureAwait(true);
+
+            LogRelease($"event=playback.release.timing stopMs={result.stopMs} disposeMs={result.disposeMs} mediaMs={result.mediaMs} cleanupMs={result.cleanupMs} onUiThread={result.onUiThread.ToString().ToLowerInvariant()}");
+            if (result.errors.Count > 0)
+            {
+                // Only a failed stop or player dispose can leave the stream open, so only those block later starts.
+                if (result.errors.Any(error => error.StartsWith("stop:", StringComparison.Ordinal) ||
+                    error.StartsWith("dispose:", StringComparison.Ordinal)))
+                    _releaseFailed = true;
+                foreach (var error in result.errors)
+                    LogRelease($"event=playback.release.error phase={error}");
+            }
+            TryEmitLifecycleEvent($"event=playback.engine.release engine=LibVLC reason={reason} path={path} callbacks=detached surface=detach-requested player=dispose-attempted media=dispose-attempted");
+        }
+        catch (Exception exception)
+        {
+            _releaseFailed = true;
+            LogRelease($"event=playback.release.error phase=unexpected error={exception.GetType().Name}");
+            try { await Task.Run(CleanupTimeshiftFiles).ConfigureAwait(true); }
+            catch (Exception cleanupException)
+            {
+                LogRelease($"event=playback.release.error phase=cleanup error={cleanupException.GetType().Name}");
+            }
         }
         finally
         {
-            try { player.Dispose(); }
-            finally
+            try { FlushWarnings(warnings, clock, !_releaseFailed); }
+            catch (Exception exception)
             {
-                try { media?.Dispose(); }
-                finally { CleanupTimeshiftFiles(); }
+                LogRelease($"event=playback.release.error phase=warnings error={exception.GetType().Name}");
             }
+            Volatile.Write(ref _releasingWarnings, null);
         }
-        LifecycleEvent?.Invoke($"event=playback.engine.release engine=LibVLC reason={reason} path=immediate callbacks=detached surface=detach-requested player=released media=released");
-        FlushWarnings();
     }
 
     private static void DetachPlayerHandlers(MediaPlayer player, EventHandlers handlers)

@@ -24,8 +24,8 @@ namespace Tvivo.App.Pages;
 
 public sealed partial class CatalogLandingPage : UserControl
 {
-    private readonly ICatalogProvider _provider = App.Services.GetRequiredService<ICatalogProvider>();
-    private readonly SqliteCatalogRepository _repository = App.Services.GetRequiredService<SqliteCatalogRepository>();
+    private readonly ICatalogProvider _provider;
+    private readonly SqliteCatalogRepository _repository;
     private readonly HoverMetadataLookup _hoverMetadataLookup;
     private readonly HoverRequestScheduler _hoverRequestScheduler = new();
     private CatalogCard? _hoveredCard;
@@ -41,6 +41,8 @@ public sealed partial class CatalogLandingPage : UserControl
     private GridViewItem? _shelfCandidateContainer;
     private CatalogCard? _expandedShelfCard;
     private GridView? _expandedShelfGrid;
+    private bool _openGridStyleUpdatePending;
+    private (long Width, int Count, long CardWidth)? _openGridStyleDecisionKey;
     private GridViewItem? _expandedShelfContainer;
     private readonly List<GridViewItem> _shiftedShelfContainers = new();
     private CatalogCardExpansionPolicy.Point? _lastShelfPointerPoint;
@@ -48,15 +50,15 @@ public sealed partial class CatalogLandingPage : UserControl
     private bool _shelfPointerNeedsMovement;
     private long _shelfExpansionGeneration;
     private long _shelfCandidateGeneration;
-    private readonly CatalogRefreshService _refresh = App.Services.GetRequiredService<CatalogRefreshService>();
+    private readonly CatalogRefreshService _refresh;
     private readonly CatalogRefreshPolicyStore _refreshPolicyStore = new();
     private readonly CatalogRefreshRetry _refreshRetry = new();
     private readonly CatalogRefreshTasks _refreshTasks;
-    private readonly ICredentialStore _credentialStore = App.Services.GetRequiredService<ICredentialStore>();
+    private readonly ICredentialStore _credentialStore;
     private CancellationTokenSource? _savedStartupAuthCts;
     private readonly ProviderAuthenticationGate _savedAuthGate = new();
     private TaskCompletionSource<bool>? _savedAuthCompletion;
-    private readonly EpgCoordinator _epgCoordinator = App.Services.GetRequiredService<EpgCoordinator>();
+    private readonly EpgCoordinator _epgCoordinator;
     internal bool EpgEnabled => _epgCoordinator.Feature.Enabled;
     private ProviderAccount? _account;
     private ProviderConnection? _connection;
@@ -345,13 +347,22 @@ public sealed partial class CatalogLandingPage : UserControl
 
     public CatalogLandingPage()
     {
+        var pageTiming = new TimingOperation("startup.catalog-page");
+        pageTiming.Mark("begin");
+        _provider = ResolveStartup<ICatalogProvider>("catalog-provider");
+        _repository = ResolveStartup<SqliteCatalogRepository>("catalog-repository");
+        _refresh = ResolveStartup<CatalogRefreshService>("refresh-service");
+        _credentialStore = ResolveStartup<ICredentialStore>("credential-store");
+        _epgCoordinator = ResolveStartup<EpgCoordinator>("epg-coordinator");
         PerfScope.Logger = LaunchDiagnostics.Write;
         _hoverMetadataLookup = new HoverMetadataLookup(_provider, _repository, log: LaunchDiagnostics.Write);
-        _spotlightSettingsService = App.Services.GetRequiredService<SpotlightSettingsService>();
+        _spotlightSettingsService = ResolveStartup<SpotlightSettingsService>("spotlight-settings");
         _refreshTasks = new CatalogRefreshTasks((account, type, cancellationToken) =>
             Task.Run(() => _refresh.RefreshTypeAsync(account, type, cancellationToken), cancellationToken));
         lock (ArtworkPagesLock) ArtworkPages.Add(new WeakReference<CatalogLandingPage>(this));
+        pageTiming.Mark("initialize-xaml-start");
         InitializeComponent();
+        pageTiming.Mark("initialize-xaml-complete");
         _shelfExpansionDwellTimer.Tick += ShelfExpansionDwellTimer_Tick;
         _shelfExpansionLeaveTimer.Tick += ShelfExpansionLeaveTimer_Tick;
         SpotlightTouchHint.Visibility = Windows.Devices.Input.PointerDevice.GetPointerDevices()
@@ -359,6 +370,7 @@ public sealed partial class CatalogLandingPage : UserControl
             ? Visibility.Visible : Visibility.Collapsed;
         ShelvesItems.ContainerContentChanging += ShelfContainerContentChanging;
         OpenShelfGrid.Unloaded += OpenShelfGrid_Unloaded;
+        OpenShelfGrid.Loaded += (_, _) => ScheduleOpenGridItemStyle("loaded");
         CatalogPageRoot.ActualThemeChanged += CatalogPageRoot_ActualThemeChanged;
         SpotlightStripItems.ItemsSource = _spotlightVisibleCards;
         _spotlightSlideTimer.Tick += SpotlightSlideTimer_Tick;
@@ -405,6 +417,15 @@ public sealed partial class CatalogLandingPage : UserControl
         Unloaded += CatalogLandingPage_Unloaded;
         UpdateModeChrome();
         _lastPerfSurfaceSnapshot = CreatePerfSurfaceSnapshot(0);
+    }
+
+    private static T ResolveStartup<T>(string name) where T : notnull
+    {
+        var timing = new TimingOperation($"startup.resolve.{name}");
+        timing.Mark("start");
+        var resolved = App.Services.GetRequiredService<T>();
+        timing.Mark("complete");
+        return resolved;
     }
 
     private Brush ThemeBrush(string key) => AppThemeBrushResolver.For(CatalogPageRoot, key);
@@ -1134,6 +1155,7 @@ public sealed partial class CatalogLandingPage : UserControl
 
     public async Task SetModeAsync(CatalogMode mode)
     {
+        LaunchDiagnostics.Breadcrumb($"event=layout.mode-change from={_activeMode} to={mode}");
         var from = _activeMode;
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         if (_activeMode != mode) CommitDeferredShelfStructure();
@@ -1354,6 +1376,8 @@ public sealed partial class CatalogLandingPage : UserControl
         ProviderConnection connection, ProviderAccount cachedAccount, CancellationTokenSource authCts,
         bool forceRefresh = false)
     {
+        var authTiming = new TimingOperation("auth.saved");
+        authTiming.Mark("begin");
         var authCompletion = _savedAuthCompletion;
         try
         {
@@ -1362,6 +1386,7 @@ public sealed partial class CatalogLandingPage : UserControl
             try
             {
                 result = await _provider.AuthenticateAsync(connection, authCts.Token);
+                authTiming.Mark("response");
             }
             catch (OperationCanceledException) when (authCts.IsCancellationRequested)
             {
@@ -1382,6 +1407,7 @@ public sealed partial class CatalogLandingPage : UserControl
             var authenticatedAccount = result.Account with { AccountId = cachedAccount.AccountId };
             _account = authenticatedAccount;
             _connection = connection with { AccountId = authenticatedAccount.AccountId };
+            authTiming.Mark("accepted");
             LogSavedAuthentication(result, cachedAccount.AccountId, "cached");
             authCompletion?.TrySetResult(true);
             UpdateSpotlightArtworkWindow();
@@ -1449,12 +1475,18 @@ public sealed partial class CatalogLandingPage : UserControl
     private async Task LoadCatalogAsync(ProviderAccount account, long generation, bool forceRefresh = false,
         bool refreshAll = false, bool cacheOnly = false)
     {
+        var loadTiming = new TimingOperation("catalog.load", _activeMode.ToString());
+        loadTiming.Mark("begin");
         var cacheStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         var cacheCompleted = false;
         LaunchDiagnostics.Write($"event=catalog.cache.load.start mode={_activeMode}");
         try
         {
+            var revisionTiming = new TimingOperation("catalog.revision", _activeMode.ToString());
+            revisionTiming.Mark("read-start");
             var observedRevision = await Task.Run(() => ReadCatalogRevision(account));
+            revisionTiming.Mark("read-complete");
+            loadTiming.Mark("revision-ready");
             if (!IsCurrentLoad(generation)) return;
             if (_catalogRevision != observedRevision)
             {
@@ -1471,6 +1503,7 @@ public sealed partial class CatalogLandingPage : UserControl
             var cacheDirty = _activityDataDirty || _favoriteDataDirty;
             var cached = cacheDirty ? null : TryGetCachedSnapshot(account);
             cached ??= await ReadCurrentCatalogSnapshotAsync(account, generation);
+            loadTiming.Mark("snapshot-ready");
             cacheCompleted = true;
             LaunchDiagnostics.Write($"event=catalog.cache.load.complete outcome={(cached is null ? "failure" : "success")} durationMs={System.Diagnostics.Stopwatch.GetElapsedTime(cacheStarted).TotalMilliseconds:0} mode={_activeMode}");
             if (!IsCurrentLoad(generation)) return;
@@ -1479,7 +1512,11 @@ public sealed partial class CatalogLandingPage : UserControl
             if (HasCatalogData(cached))
             {
                 if (!ReferenceEquals(cached, _lastAppliedSourceSnapshot))
+                {
                     await ApplySnapshotAsync(cached, () => IsCurrentLoad(generation));
+                    loadTiming.Mark("ui-applied");
+                    TimingFrame.AfterNextFrame(loadTiming, "first-catalog-frame");
+                }
                 _activityDataDirty = false;
                 _favoriteDataDirty = false;
                 _firstCatalogLoadCompleted = true;
@@ -1544,6 +1581,8 @@ public sealed partial class CatalogLandingPage : UserControl
 
             if (HasCatalogData(cached)) CaptureBrowseState();
             ShowRefreshingStatus();
+            var refreshTiming = new TimingOperation("catalog.refresh", _activeMode.ToString());
+            refreshTiming.Mark("fetch-start");
             var refreshStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             LaunchDiagnostics.Write($"event=catalog.cache.refresh.start mode={_activeMode}");
             var anyChanged = false;
@@ -1554,6 +1593,8 @@ public sealed partial class CatalogLandingPage : UserControl
             {
                 var typeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 var typeTrace = Guid.NewGuid().ToString("N")[..12];
+                var typeTiming = new TimingOperation("catalog.refresh-type", type.ToString());
+                typeTiming.Mark("start");
                 try
                 {
                     if (forceRefresh && _refreshTasks.TryGetActive(account.AccountId, type, out var active) && active is not null)
@@ -1563,6 +1604,7 @@ public sealed partial class CatalogLandingPage : UserControl
                     }
                     var changed = await _refreshTasks.RefreshTypeAsync(account, type,
                         _savedStartupAuthCts?.Token ?? CancellationToken.None);
+                    typeTiming.Mark("refresh-method-complete");
                     if (!IsCurrentLoad(generation)) return;
                     if (!changed) throw new CatalogFailureException(new(CatalogFailureKind.EmptyValid,
                         "catalog.replace", null, Guid.NewGuid().ToString("N")[..12]));
@@ -1613,11 +1655,14 @@ public sealed partial class CatalogLandingPage : UserControl
             _renderedPageCache.Invalidate();
 
             var refreshed = await ReadCurrentCatalogSnapshotAsync(account, generation);
+            refreshTiming.Mark("snapshot-ready");
             if (!IsCurrentLoad(generation)) return;
             if (refreshed is null) return;
 
             CacheSnapshot(account, refreshed);
             await ApplySnapshotAsync(refreshed, () => IsCurrentLoad(generation), deferShelfStructure: true);
+            refreshTiming.Mark("ui-applied");
+            TimingFrame.AfterNextFrame(refreshTiming, "first-updated-frame");
             StartEpgIfVisible();
             _firstCatalogLoadCompleted = true;
             DismissFirstLoadTakeover();
@@ -1709,6 +1754,8 @@ public sealed partial class CatalogLandingPage : UserControl
         CategorySort sort)
     {
         var pageRevision = CurrentPageRevision();
+        var snapshotTiming = new TimingOperation("catalog.snapshot", mode.ToString());
+        snapshotTiming.Mark("query-start");
         var openShelfId = _openShelfId;
         var openShelfType = _openShelfType;
         var snapshot = await Task.Run(() =>
@@ -1769,9 +1816,12 @@ public sealed partial class CatalogLandingPage : UserControl
             var shelves = BuildShelves(account, groups, filter, mode, sort, categoryDescriptors);
             return new CatalogSnapshot(mode, groups, groupId, offset, page, shelves);
         });
+        snapshotTiming.Mark("query-complete");
 
         var spotlightRevision = _spotlightSettingsService.Revision;
+        snapshotTiming.Mark("spotlight-start");
         var spotlight = await Task.Run(() => BuildSpotlightShelves(account, mode, snapshot.Shelves));
+        snapshotTiming.Mark("spotlight-complete");
         return snapshot with { Filter = filter ?? string.Empty, SpotlightSource = spotlight, SpotlightRevision = spotlightRevision,
             Revision = pageRevision };
     }
@@ -2066,25 +2116,27 @@ public sealed partial class CatalogLandingPage : UserControl
         using var perfScope = PerfScope.Begin("BuildShelves");
         using var refreshPhase = PerfScope.BeginPhase("snapshotBuild");
         if (mode == CatalogMode.MyTvivo)
-            return BuildMyTvivoShelves(account, filter);
+            return TimedCatalogQuery("my-shelves", mode, () => BuildMyTvivoShelves(account, filter));
 
         var type = TypeForMode(mode);
         var noun = NounFor(type);
         var shelves = new List<CatalogShelf>();
         AddActivityShelf(account, shelves, "__continue", "Continue watching", type,
-            type == CatalogItemType.Live
+            TimedCatalogQuery("continue-shelf", mode, () => type == CatalogItemType.Live
                 ? _repository.GetRecentlyPlayed(account, type, _connection, int.MaxValue, filter)
-                : _repository.GetContinueWatching(account, type, _connection, int.MaxValue, filter),
+                : _repository.GetContinueWatching(account, type, _connection, int.MaxValue, filter)),
             isContinueWatching: type != CatalogItemType.Live);
         AddActivityShelf(account, shelves, "__recent_added", "Recently added", type,
-            _repository.GetRecentlyAdded(account, type, _connection, int.MaxValue, filter));
+            TimedCatalogQuery("recent-added-shelf", mode, () => _repository.GetRecentlyAdded(account, type, _connection, int.MaxValue, filter)));
         AddActivityShelf(account, shelves, "__favorites", "Favorites", type,
-            _repository.GetFavorites(account, type, _connection, int.MaxValue, filter));
+            TimedCatalogQuery("favorites-shelf", mode, () => _repository.GetFavorites(account, type, _connection, int.MaxValue, filter)));
 
-        var allChannels = _repository.GetArtworkFirstPreview(account, _connection, type, ShelfPreviewSize, filter);
+        var allChannels = TimedCatalogQuery("preview-shelf", mode,
+            () => _repository.GetArtworkFirstPreview(account, _connection, type, ShelfPreviewSize, filter));
         if (allChannels.Count > 0)
         {
-            var allPage = _repository.GetChannels(account, _connection, type, filter: filter, offset: 0, limit: 1);
+            var allPage = TimedCatalogQuery("preview-count", mode,
+                () => _repository.GetChannels(account, _connection, type, filter: filter, offset: 0, limit: 1));
             shelves.Add(CreateShelf(account,
                 "__recent",
                 AllItemsShelfTitle(type),
@@ -2096,7 +2148,8 @@ public sealed partial class CatalogLandingPage : UserControl
                 allPage.LatestAddedAt));
         }
 
-        categoryDescriptors ??= _repository.GetCategoryShelfDescriptors(account, type, filter);
+        categoryDescriptors ??= TimedCatalogQuery("category-shelves", mode,
+            () => _repository.GetCategoryShelfDescriptors(account, type, filter));
         foreach (var descriptor in SortGroups(categoryDescriptors, sort))
         {
             var group = descriptor.Group;
@@ -2115,6 +2168,15 @@ public sealed partial class CatalogLandingPage : UserControl
         }
 
         return DeduplicateShelves(shelves);
+    }
+
+    private static T TimedCatalogQuery<T>(string phase, CatalogMode mode, Func<T> query)
+    {
+        var timing = new TimingOperation($"catalog.query.{phase}", mode.ToString());
+        timing.Mark("start");
+        var value = query();
+        timing.Mark("complete");
+        return value;
     }
 
     private static IReadOnlyList<ChannelGroup> SortGroups(IReadOnlyList<ChannelGroup> groups, CategorySort sort) =>
@@ -2187,16 +2249,16 @@ public sealed partial class CatalogLandingPage : UserControl
     private IReadOnlyList<Channel> GetMyTvivoShelfItems(
         ProviderAccount account,
         MyTvivoShelfDefinition definition,
-        string? filter) => definition.Kind switch
-    {
-        // Live has no resume position: its "continue" shelf is the channels watched most recently.
-        MyTvivoShelfKind.ContinueWatching when definition.Type == CatalogItemType.Live => _repository.GetRecentlyPlayed(account, definition.Type, _connection, int.MaxValue, filter),
-        MyTvivoShelfKind.ContinueWatching => _repository.GetContinueWatching(account, definition.Type, _connection, int.MaxValue, filter),
-        MyTvivoShelfKind.RecentlyAdded => _repository.GetRecentlyAdded(account, definition.Type, _connection, int.MaxValue, filter),
-        MyTvivoShelfKind.Favorites => _repository.GetFavorites(account, definition.Type, _connection, int.MaxValue, filter),
-        MyTvivoShelfKind.Watched => _repository.GetWatched(account, definition.Type, _connection, int.MaxValue, filter),
-        _ => Array.Empty<Channel>(),
-    };
+        string? filter) => TimedCatalogQuery($"activity-shelf-{definition.Kind}", CatalogMode.MyTvivo, () => definition.Kind switch
+        {
+            // Live has no resume position: its "continue" shelf is the channels watched most recently.
+            MyTvivoShelfKind.ContinueWatching when definition.Type == CatalogItemType.Live => _repository.GetRecentlyPlayed(account, definition.Type, _connection, int.MaxValue, filter),
+            MyTvivoShelfKind.ContinueWatching => _repository.GetContinueWatching(account, definition.Type, _connection, int.MaxValue, filter),
+            MyTvivoShelfKind.RecentlyAdded => _repository.GetRecentlyAdded(account, definition.Type, _connection, int.MaxValue, filter),
+            MyTvivoShelfKind.Favorites => _repository.GetFavorites(account, definition.Type, _connection, int.MaxValue, filter),
+            MyTvivoShelfKind.Watched => _repository.GetWatched(account, definition.Type, _connection, int.MaxValue, filter),
+            _ => Array.Empty<Channel>(),
+        });
 
     private void AddActivityShelf(
         ProviderAccount account,
@@ -3629,6 +3691,7 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private void SpotlightStripItems_LayoutUpdated(object? sender, object args)
     {
+        LaunchDiagnostics.Breadcrumb($"event=layout.spotlight-layout visible={_spotlightVisibleCards.Count} width={SpotlightStripViewer.ViewportWidth:0}");
         if (!_spotlightArtworkLayoutPending || SpotlightStripViewer.ViewportWidth <= 0 ||
             _spotlightVisibleCards.Any(card => card.SpotlightButton is not { ActualWidth: > 0 })) return;
         _spotlightArtworkLayoutPending = false;
@@ -3649,6 +3712,7 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private void SpotlightStripViewer_SizeChanged(object sender, SizeChangedEventArgs args)
     {
+        LaunchDiagnostics.Breadcrumb($"event=layout.spotlight-size width={args.NewSize.Width:0} height={args.NewSize.Height:0}");
         StartSpotlightLayout();
         _spotlightState = _spotlightState.Resize(SpotlightStripViewer.ActualWidth, !_uiSettings.AnimationsEnabled);
         UpdateSpotlightCardStates();
@@ -4547,6 +4611,7 @@ public sealed partial class CatalogLandingPage : UserControl
         container.DataContextChanged -= ShelfContainer_DataContextChanged;
         container.DataContextChanged += ShelfContainer_DataContextChanged;
         ResetRecycledShelfContainer(container);
+        LaunchDiagnostics.Breadcrumb($"event=layout.shelf-rebind realized={_shelfContainersRealized + 1} live={_liveShelfContainers}");
         Interlocked.Increment(ref _shelfContainersRealized);
         if (_liveShelfContainerElements.Add(container)) Interlocked.Increment(ref _liveShelfContainers);
     }
@@ -4905,6 +4970,7 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private void RenderShelfSurface(CatalogSnapshot snapshot, bool deferShelfStructure = false)
     {
+        LaunchDiagnostics.Breadcrumb($"event=layout.catalog-render mode={snapshot.Mode} shelves={snapshot.Shelves.Count} open={_openShelfId is not null}");
         CatalogLayoutChanged();
         var openShelf = _openShelfId is null ? null : snapshot.Shelves.FirstOrDefault(shelf => shelf.Id == _openShelfId);
         var isOpen = openShelf is not null;
@@ -4928,6 +4994,7 @@ public sealed partial class CatalogLandingPage : UserControl
                     snapshot.Mode == CatalogMode.MyTvivo ? TypeForSource(channel.Source.Kind) : type,
                     QualityFromText(openShelf!.Title),
                     isContinueWatching: openShelf.Id is "__continue" or "__my_continue_movie" or "__my_continue_series")).ToArray();
+            ScheduleOpenGridItemStyle("items");
         }
         else
         {
@@ -4990,7 +5057,7 @@ public sealed partial class CatalogLandingPage : UserControl
     private void ShelvesScrollViewer_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs args)
     {
         CatalogLayoutChanged();
-        if (ReferenceEquals(sender, _openShelfScrollViewer)) UpdateOpenGridItemStyle();
+        if (ReferenceEquals(sender, _openShelfScrollViewer)) ScheduleOpenGridItemStyle("scroll-viewer");
         RecordShelfScrollAndSchedule();
         RevealScrollNavForRecentScroll();
     }
@@ -5371,6 +5438,7 @@ public sealed partial class CatalogLandingPage : UserControl
                 shelf => shelf.Id,
                 (_, refreshed) => refreshed,
                 deferStructuralChanges);
+            LaunchDiagnostics.Breadcrumb($"event=layout.shelf-reconcile current={current.Length} incoming={incoming.Count} added={reconciliation.AddedCount} removed={reconciliation.RemovedCount} moved={reconciliation.ReorderedCount}");
             if (reconciliation.StructuralChangesDeferred || reconciliation.AddedCount > 0 ||
                 reconciliation.RemovedCount > 0 || reconciliation.ReorderedCount > 0)
                 CatalogLayoutChanged();
@@ -5504,6 +5572,8 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private async Task OpenShelfAsync(CatalogShelf shelf)
     {
+        var timing = new TimingOperation("folder", _activeMode.ToString());
+        timing.Mark("click");
         EndCatalogHover("page-change");
         CommitDeferredShelfStructure();
         shelf = _renderedShelves.FirstOrDefault(row => row.Id == shelf.Id)?.ToCatalogShelf() ?? shelf;
@@ -5527,11 +5597,13 @@ public sealed partial class CatalogLandingPage : UserControl
         _openShelfType = shelf.Type;
         _selectedGroupId = shelf.GroupId;
         _offset = 0;
-        await ShowCachedPageAsync();
+        await ShowCachedPageAsync(_activeMode, SearchBox.Text, _selectedGroupId, _offset, timing);
     }
 
     private async void BackToShelves_Click(object sender, RoutedEventArgs args)
     {
+        var timing = new TimingOperation("shelves-back", _activeMode.ToString());
+        timing.Mark("click");
         EndCatalogHover("page-change");
         BrowseContextChanging?.Invoke(this, EventArgs.Empty);
         _openShelfId = null;
@@ -5543,11 +5615,13 @@ public sealed partial class CatalogLandingPage : UserControl
         var instant = root is not null && root.AccountId == _account?.AccountId &&
             root.Snapshot.Mode == _activeMode && root.Filter == (SearchBox.Text ?? string.Empty) &&
             root.Sort == _categorySort;
-        LaunchDiagnostics.Write($"event=nav.back instant={instant} mode={_activeMode}");
+        var revisionDiffered = false;
+        var spotlightRevisionDiffered = false;
         if (instant && _account is { } account)
         {
             var requestGeneration = Interlocked.Increment(ref _pageQueryGeneration);
-            var shown = root!.Snapshot with
+            var savedSnapshot = root!.Snapshot;
+            var shown = savedSnapshot with
             {
                 SelectedGroupId = null,
                 Offset = 0,
@@ -5556,8 +5630,23 @@ public sealed partial class CatalogLandingPage : UserControl
             };
             await ApplySnapshotAsync(shown, () => IsCurrentPageRequest(requestGeneration, account));
             if (!IsCurrentPageRequest(requestGeneration, account)) return;
+            revisionDiffered = savedSnapshot.Revision != CurrentPageRevision();
+            spotlightRevisionDiffered = savedSnapshot.SpotlightRevision != _spotlightSettingsService.Revision;
+            if (!revisionDiffered && !spotlightRevisionDiffered)
+            {
+                CacheSnapshot(account, shown);
+                timing.Mark("ui-apply-complete");
+                TimingFrame.AfterNextFrame(timing, "first-frame");
+                LaunchDiagnostics.Write($"event=nav.back reread=false mode={_activeMode}");
+                return;
+            }
         }
-        await ShowCachedPageAsync();
+        var differingRevisions = new List<string>();
+        if (revisionDiffered) differingRevisions.Add("Revision");
+        if (spotlightRevisionDiffered) differingRevisions.Add("SpotlightRevision");
+        var differed = instant ? $" revisions={string.Join(",", differingRevisions)}" : " reason=instant-unavailable";
+        LaunchDiagnostics.Write($"event=nav.back reread=true mode={_activeMode}{differed}");
+        await ShowCachedPageAsync(_activeMode, SearchBox.Text, _selectedGroupId, _offset, timing);
     }
 
     private void ShelfCards_ItemClick(object sender, ItemClickEventArgs args)
@@ -5639,6 +5728,7 @@ public sealed partial class CatalogLandingPage : UserControl
 
     private void CatalogCardContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
+        if (ReferenceEquals(sender, OpenShelfGrid)) ScheduleOpenGridItemStyle("realized");
         using var perfScope = PerfScope.Begin("ContainerContentChanging");
         if (args.InRecycleQueue)
         {
@@ -5690,7 +5780,7 @@ public sealed partial class CatalogLandingPage : UserControl
             gridView.SizeChanged += OpenShelfGrid_SizeChanged;
         }
         AttachOpenShelfScrollViewer();
-        UpdateOpenGridItemStyle();
+        ScheduleOpenGridItemStyle("loaded");
         gridView.LayoutUpdated -= OpenShelfGrid_LayoutUpdated;
         gridView.LayoutUpdated += OpenShelfGrid_LayoutUpdated;
     }
@@ -5698,37 +5788,43 @@ public sealed partial class CatalogLandingPage : UserControl
     private void OpenShelfGrid_SizeChanged(object sender, SizeChangedEventArgs args)
     {
         CatalogLayoutChanged();
-        UpdateOpenGridItemStyle();
+        ScheduleOpenGridItemStyle("size");
     }
 
-    private void UpdateOpenGridItemStyle()
+    private void ScheduleOpenGridItemStyle(string reason)
+    {
+        if (_openGridStyleUpdatePending || !OpenShelfGrid.DispatcherQueue.HasThreadAccess) return;
+        _openGridStyleUpdatePending = true;
+        if (!OpenShelfGrid.DispatcherQueue.TryEnqueue(() =>
+        {
+            _openGridStyleUpdatePending = false;
+            UpdateOpenGridItemStyle(reason);
+        })) _openGridStyleUpdatePending = false;
+    }
+
+    private void UpdateOpenGridItemStyle(string reason)
     {
         if (OpenShelfGrid.Visibility != Visibility.Visible) return;
         if (ReferenceEquals(_expandedShelfGrid, OpenShelfGrid)) return;
         var viewer = _openShelfScrollViewer ?? FindShelfScrollViewer(OpenShelfGrid);
-        var canExpand = false;
+        if (viewer is not { ViewportWidth: > 0 }) return;
         var compactWidth = 190d;
-        if (viewer is { ViewportWidth: > 0 })
-        {
-            var rows = new List<(double Top, double Height, double Right)>();
-            for (var index = 0; index < OpenShelfGrid.Items.Count; index++)
-            {
-                if (OpenShelfGrid.ContainerFromIndex(index) is not GridViewItem item || item.ActualWidth <= 0) continue;
-                if (item.Content is CatalogCard card) compactWidth = card.Width;
-                var bounds = item.TransformToVisual(viewer).TransformBounds(
-                    new Windows.Foundation.Rect(0, 0, item.ActualWidth, item.ActualHeight));
-                var rowIndex = rows.FindIndex(row => CatalogCardExpansionPolicy.SameVisualRow(
-                    row.Top, row.Height, bounds.Top, bounds.Height));
-                var right = bounds.Right + Math.Max(0, item.Margin.Right);
-                if (rowIndex < 0) rows.Add((bounds.Top, bounds.Height, right));
-                else rows[rowIndex] = (rows[rowIndex].Top, rows[rowIndex].Height, Math.Max(rows[rowIndex].Right, right));
-            }
-            canExpand = rows.Any(row => CatalogCardExpansionPolicy.OpenGridExtra(compactWidth,
-                CatalogCardExpansionPolicy.DefaultGap,
-                viewer.ViewportWidth - OpenShelfGrid.Padding.Right - row.Right) > 0);
-        }
-        var key = canExpand ? "AppWideShelfGridViewItemStyle" : "AppCardGridViewItemStyle";
-        if (Application.Current.Resources.TryGetValue(key, out var resource) && resource is Style style &&
+        if (OpenShelfGrid.Items.Count > 0 && OpenShelfGrid.Items[0] is CatalogCard firstCard)
+            compactWidth = firstCard.Width;
+        var width = viewer.ViewportWidth - OpenShelfGrid.Padding.Left - OpenShelfGrid.Padding.Right;
+        var stride = compactWidth + CatalogCardExpansionPolicy.DefaultGap;
+        var columns = Math.Max(1, (int)Math.Floor((width + CatalogCardExpansionPolicy.DefaultGap) / stride));
+        var remainder = width - columns * compactWidth - (columns - 1) * CatalogCardExpansionPolicy.DefaultGap;
+        var lastRowCount = OpenShelfGrid.Items.Count % columns;
+        var lastRowFree = lastRowCount == 0 ? remainder : remainder + (columns - lastRowCount) * stride;
+        var canExpand = CatalogCardExpansionPolicy.OpenGridExtra(compactWidth,
+            CatalogCardExpansionPolicy.DefaultGap, lastRowFree) > 0;
+        var decisionKey = ((long)Math.Round(width), OpenShelfGrid.Items.Count, (long)Math.Round(compactWidth));
+        if (_openGridStyleDecisionKey == decisionKey) return;
+        _openGridStyleDecisionKey = decisionKey;
+        LaunchDiagnostics.Breadcrumb($"event=layout.open-grid-style reason={reason} width={decisionKey.Item1} count={decisionKey.Item2} wide={canExpand}");
+        var styleKey = canExpand ? "AppWideShelfGridViewItemStyle" : "AppCardGridViewItemStyle";
+        if (Application.Current.Resources.TryGetValue(styleKey, out var resource) && resource is Style style &&
             !ReferenceEquals(OpenShelfGrid.ItemContainerStyle, style))
             OpenShelfGrid.ItemContainerStyle = style;
     }
@@ -5749,7 +5845,6 @@ public sealed partial class CatalogLandingPage : UserControl
     private void OpenShelfGrid_LayoutUpdated(object? sender, object args)
     {
         AttachOpenShelfScrollViewer();
-        UpdateOpenGridItemStyle();
     }
 
     private void AttachOpenShelfScrollViewer()
@@ -6065,6 +6160,8 @@ public sealed partial class CatalogLandingPage : UserControl
     private async void SearchBox_TextChanged(object sender, TextChangedEventArgs args)
     {
         if (_suppressSearchChanged || !_isReadyForInteraction) return;
+        var timing = new TimingOperation("search", _activeMode.ToString());
+        timing.Mark("edit");
         EndCatalogHover("search-change");
         CommitDeferredShelfStructure();
         CancelShelfPreviewLoads();
@@ -6074,7 +6171,7 @@ public sealed partial class CatalogLandingPage : UserControl
         if (string.IsNullOrWhiteSpace(SearchBox.Text) && _openShelfId is null)
             _selectedGroupId = null;
         _offset = 0;
-        await ShowCachedPageAsync(_activeMode, SearchBox.Text, _selectedGroupId, _offset);
+        await ShowCachedPageAsync(_activeMode, SearchBox.Text, _selectedGroupId, _offset, timing);
         ResetBrowseScroll();
     }
 
@@ -6153,11 +6250,13 @@ public sealed partial class CatalogLandingPage : UserControl
     public async void SetCategorySort(string? tag)
     {
         if (!_isReadyForInteraction || !Enum.TryParse<CategorySort>(tag, out var sort) || sort == _categorySort) return;
+        var timing = new TimingOperation("sort", _activeMode.ToString());
+        timing.Mark("click");
         CommitDeferredShelfStructure();
         BrowseContextChanging?.Invoke(this, EventArgs.Empty);
         _categorySort = sort;
         if (_account is null) return;
-        await ShowCachedPageAsync(_activeMode, SearchBox.Text, _selectedGroupId, _offset);
+        await ShowCachedPageAsync(_activeMode, SearchBox.Text, _selectedGroupId, _offset, timing);
         ResetBrowseScroll();
     }
 
@@ -6180,10 +6279,13 @@ public sealed partial class CatalogLandingPage : UserControl
     private Task ShowCachedPageAsync() =>
         ShowCachedPageAsync(_activeMode, SearchBox.Text, _selectedGroupId, _offset);
 
-    private async Task ShowCachedPageAsync(CatalogMode mode, string? filter, string? groupId, int requestedOffset)
+    private async Task ShowCachedPageAsync(CatalogMode mode, string? filter, string? groupId, int requestedOffset,
+        TimingOperation? timing = null)
     {
         var account = _account;
         if (account is null) return;
+        timing ??= new TimingOperation("catalog.snapshot", mode.ToString());
+        timing.Mark("query-start");
 
         var requestGeneration = Interlocked.Increment(ref _pageQueryGeneration);
         var sort = _categorySort;
@@ -6197,6 +6299,7 @@ public sealed partial class CatalogLandingPage : UserControl
                 RemoveCachedSnapshot(key);
                 var readStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 var read = await ReadCatalogSnapshotAsync(account, groupId, filter, requestedOffset, mode, sort);
+                timing.Mark("query-complete");
                 if (_pageSwitchPerf is { } pagePerf && pagePerf.To == mode)
                     pagePerf.DbReadMs += System.Diagnostics.Stopwatch.GetElapsedTime(readStarted).TotalMilliseconds;
                 if (!IsCurrentPageRequest(requestGeneration, account)) return;
@@ -6204,9 +6307,13 @@ public sealed partial class CatalogLandingPage : UserControl
                 CacheSnapshot(account, read);
                 cached = new CachedCatalogSnapshot(read, EstimateSnapshotBytes(read));
             }
+            else timing.Mark("snapshot-cache-hit");
             if (!IsCurrentPageRequest(requestGeneration, account)) return;
             var renderStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            timing.Mark("ui-apply-start");
             await ApplySnapshotAsync(cached.Snapshot, () => IsCurrentPageRequest(requestGeneration, account));
+            timing.Mark("ui-apply-complete");
+            TimingFrame.AfterNextFrame(timing, "first-frame");
             if (_pageSwitchPerf is { } renderPerf && renderPerf.To == mode)
                 renderPerf.RenderMs += System.Diagnostics.Stopwatch.GetElapsedTime(renderStarted).TotalMilliseconds;
         }

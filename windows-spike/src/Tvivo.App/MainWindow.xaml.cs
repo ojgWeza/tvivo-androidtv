@@ -42,9 +42,9 @@ public sealed partial class MainWindow : Window
 
     private PlaybackService _playback;
     private readonly VlcPlaybackEngine _vlcEngine;
-    private readonly FFmpegInteropPlaybackEngine _nativeEngine;
+    private FFmpegInteropPlaybackEngine? _nativeEngine;
     private readonly PlaybackService _vlcPlayback;
-    private readonly PlaybackService _nativePlayback;
+    private PlaybackService? _nativePlayback;
     private IPlaybackEngine _engine;
     private readonly EpgCoordinator _epgCoordinator;
     private ITrackSelectingEngine? _trackSelectingEngine;
@@ -169,6 +169,7 @@ public sealed partial class MainWindow : Window
     private bool _closeRequestLogged;
     private bool _closeRequestedByButton;
     private long _closeRequestedAt;
+    private TimingOperation? _closeTiming;
     private string? _pendingNativeCloseVia;
     private bool _isCinemaMode;
     private bool _cinemaTransitionInProgress;
@@ -234,6 +235,7 @@ public sealed partial class MainWindow : Window
     private long _diagnosticOpenStartedAt;
     private long _diagnosticLastPosition;
     private bool _diagnosticFirstProgressReported;
+    private TimingOperation? _playbackTiming;
     private DateTimeOffset _lastResumeSavedAt;
     private readonly long _stallClockStart = Stopwatch.GetTimestamp();
     private readonly DispatcherTimer _playbackUiTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
@@ -249,23 +251,22 @@ public sealed partial class MainWindow : Window
 
     public MainWindow()
     {
+        var constructorTiming = new TimingOperation("startup.mainwindow");
+        constructorTiming.Mark("begin");
         PerfScope.Logger = LaunchDiagnostics.Write;
         _selectedTheme = _themePreferenceStore.Read();
         LaunchDiagnostics.Write("MainWindow constructor entered");
-        _vlcEngine = App.Services.GetRequiredService<VlcPlaybackEngine>();
+        _vlcEngine = ResolveStartup<VlcPlaybackEngine>("vlc-engine");
         _vlcEngine.StateChanged += VlcEngine_StateChanged;
-        _nativeEngine = App.Services.GetRequiredService<FFmpegInteropPlaybackEngine>();
-        _nativeEngine.PlaybackFailed += NativeEngine_PlaybackFailed;
         _vlcEngine.LifecycleEvent += LaunchDiagnostics.Write;
-        _nativeEngine.LifecycleEvent += LaunchDiagnostics.Write;
         _vlcPlayback = new PlaybackService(_vlcEngine);
-        _nativePlayback = new PlaybackService(_nativeEngine);
+        _engine = _vlcEngine;
         var useVlc = string.Equals(ReadPlaybackEnginePreference(), "LibVLC", StringComparison.Ordinal);
-        Volatile.Write(ref _engine, useVlc ? _vlcEngine : _nativeEngine);
+        Volatile.Write(ref _engine, _vlcEngine);
         _preferredEngine = _engine;
         LaunchDiagnostics.SetAppContext(EngineLabel(_engine), _selectedTheme.ToString());
-        _playback = useVlc ? _vlcPlayback : _nativePlayback;
-        _epgCoordinator = App.Services.GetRequiredService<EpgCoordinator>();
+        _playback = _vlcPlayback;
+        _epgCoordinator = ResolveStartup<EpgCoordinator>("epg-coordinator");
         _epgCoordinator.PlaybackBusy = () =>
         {
             try
@@ -279,14 +280,23 @@ public sealed partial class MainWindow : Window
                 return false;
             }
         };
-        _homePage = new HomePage();
-        _providerSetupPage = new ProviderSetupPage();
-        _accountPage = new AccountPage();
-        _catalogLandingPage = new CatalogLandingPage();
+        _homePage = ConstructStartup("home-page", () => new HomePage());
+        _providerSetupPage = ConstructStartup("setup-page", () => new ProviderSetupPage());
+        _accountPage = ConstructStartup("account-page", () => new AccountPage());
+        _catalogLandingPage = ConstructStartup("catalog-page", () => new CatalogLandingPage());
         _homePage.UseArtworkPipeline(_catalogLandingPage);
-        _catalogRepository = App.Services.GetRequiredService<SqliteCatalogRepository>();
-        _fileSizeProbe = App.Services.GetRequiredService<IFileSizeProbe>();
+        _catalogRepository = ResolveStartup<SqliteCatalogRepository>("catalog-repository");
+        _fileSizeProbe = ResolveStartup<IFileSizeProbe>("file-size-probe");
+        constructorTiming.Mark("initialize-xaml-start");
         InitializeComponent();
+        constructorTiming.Mark("initialize-xaml-complete");
+        if (!useVlc)
+        {
+            Volatile.Write(ref _engine, GetNativeEngine());
+            _preferredEngine = _engine;
+            _playback = _nativePlayback!;
+            LaunchDiagnostics.SetAppContext(EngineLabel(_engine), _selectedTheme.ToString());
+        }
         BuildPlaybackSpeedFlyouts();
         SleepTimerStateChanged += MainWindow_SleepTimerStateChanged;
         WindowRoot.ActualThemeChanged += WindowRoot_ActualThemeChanged;
@@ -325,6 +335,7 @@ public sealed partial class MainWindow : Window
         WindowRoot.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(WindowRoot_PointerWheelInput), true);
         WindowRoot.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler((_, e) =>
         {
+            if (!LaunchDiagnostics.IsVerboseDiagnosticsEnabled) return;
             var tick = Environment.TickCount64;
             if (tick - _lastWindowMoveLogAt < 1000) return;
             _lastWindowMoveLogAt = tick;
@@ -376,8 +387,6 @@ public sealed partial class MainWindow : Window
         _catalogLandingPage.InteractionReadinessChanged += CatalogLandingPage_InteractionReadinessChanged;
         _catalogLandingPage.StartupPhaseCompleted += CatalogLandingPage_StartupPhaseCompleted;
         _catalogLandingPage.SearchTextChanged += CatalogLandingPage_SearchTextChanged;
-        _nativeEngine.Player.Volume = 1;
-        NativePlayerElement.SetMediaPlayer(_nativeEngine.Player);
         _accountPage.SetPlaybackEngine(useVlc ? "LibVLC" : "Native");
         _accountPage.SetPlaybackAttempts(_playbackAttempts);
         _accountPage.SetMinimizeToMiniMode(_minimizeToMiniMode);
@@ -419,6 +428,47 @@ public sealed partial class MainWindow : Window
         _cooldownProgressTimer.Tick += RecentlyLeftCooldownProgress_Tick;
         _catalogLandingPage.BrowseContextChanging += (_, _) => FlushPendingVisits();
         LaunchDiagnostics.Write("MainWindow constructor completed");
+        constructorTiming.Mark("complete");
+    }
+
+    private static T ResolveStartup<T>(string name) where T : notnull
+    {
+        var timing = new TimingOperation($"startup.resolve.{name}");
+        timing.Mark("start");
+        var resolved = App.Services.GetRequiredService<T>();
+        timing.Mark("complete");
+        return resolved;
+    }
+
+    private FFmpegInteropPlaybackEngine GetNativeEngine()
+    {
+        if (_nativeEngine is not null) return _nativeEngine;
+        if (!DispatcherQueue.HasThreadAccess)
+            throw new InvalidOperationException("The native playback engine must be created on the UI thread.");
+        var timing = new TimingOperation("native-engine.create");
+        timing.Mark("start");
+        var engine = ResolveStartup<FFmpegInteropPlaybackEngine>("native-engine");
+        engine.Player.Volume = _engine.Volume / 100d;
+        engine.IsMuted = _playbackMuteState.IsMuted;
+        engine.PlaybackRate = _engine is IPlaybackRateEngine rateEngine ? rateEngine.PlaybackRate : 1;
+        engine.PlaybackFailed += NativeEngine_PlaybackFailed;
+        engine.LifecycleEvent += LaunchDiagnostics.Write;
+        _nativeEngine = engine;
+        _nativePlayback = new PlaybackService(engine);
+        if (NativePlayerElement is not null) NativePlayerElement.SetMediaPlayer(engine.Player);
+        timing.Mark("complete");
+        return engine;
+    }
+
+    private static bool IsNativeEngine(IPlaybackEngine engine) => engine is FFmpegInteropPlaybackEngine;
+
+    private static T ConstructStartup<T>(string name, Func<T> construct)
+    {
+        var timing = new TimingOperation($"startup.construct.{name}");
+        timing.Mark("start");
+        var value = construct();
+        timing.Mark("complete");
+        return value;
     }
 
     public void PrepareForActivation()
@@ -429,11 +479,15 @@ public sealed partial class MainWindow : Window
 
     private void WindowStateButton_Click(object sender, RoutedEventArgs args)
     {
+        var timing = new TimingOperation("fullscreen");
+        timing.Mark("click");
         var target = _windowState.EffectiveMode == WindowStateController.WindowMode.Fullscreen
             ? WindowStateController.WindowMode.Windowed
             : WindowStateController.WindowMode.Fullscreen;
         _windowState.RequestWindowMode(target);
         ApplyWindowChromeState();
+        timing.Mark("layout-applied");
+        TimingFrame.AfterNextFrame(timing, "layout-stable");
     }
 
     private void MinimizeWindowButton_Click(object sender, RoutedEventArgs args)
@@ -460,12 +514,17 @@ public sealed partial class MainWindow : Window
     {
         _closeRequestLogged = true;
         _closeRequestedAt = Stopwatch.GetTimestamp();
+        _closeTiming = new TimingOperation("app.close");
+        _closeTiming.Mark("requested");
         var presentation = _windowState.IsWindowMini ? "WindowMini" : _playerPresentation.ToString();
         LaunchDiagnostics.Write($"event=window.close-requested utc={DateTimeOffset.UtcNow:O} via={via} presentation={presentation} playing={(_currentSource is not null && (_engine.IsPlaying || _engine.IsPaused || _engine.IsBuffering)).ToString().ToLowerInvariant()}");
     }
 
-    private static void LogCloseStage(string name, long startedAt) =>
+    private void LogCloseStage(string name, long startedAt)
+    {
         LaunchDiagnostics.Write($"event=window.close-stage utc={DateTimeOffset.UtcNow:O} name={name} ms={Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds:0}");
+        _closeTiming?.Mark(name);
+    }
 
     private void TitleBarDragRegion_PointerPressed(object sender, PointerRoutedEventArgs args)
     {
@@ -513,7 +572,7 @@ public sealed partial class MainWindow : Window
         if (args.Key == Windows.System.VirtualKey.Escape && _isCinemaMode && _currentPage == ShellPage.Player)
         {
             var action = EscapeKeyPolicy.GetAction(PlayerPresentation.Cinema, _cinemaEscapeSetting);
-            if (action == EscapeKeyAction.ExitCinemaToMiniPlayer && !ReferenceEquals(_engine, _nativeEngine) && _currentSource is not null)
+            if (action == EscapeKeyAction.ExitCinemaToMiniPlayer && !IsNativeEngine(_engine) && _currentSource is not null)
                 EnterWindowMiniPlayer(explicitCinemaButton: true);
             else
                 SetCinemaMode(false);
@@ -660,7 +719,7 @@ public sealed partial class MainWindow : Window
         if (_currentPage is null)
             return;
 
-        var selectedEngine = engineTag == "LibVLC" ? (IPlaybackEngine)_vlcEngine : _nativeEngine;
+        var selectedEngine = engineTag == "LibVLC" ? (IPlaybackEngine)_vlcEngine : GetNativeEngine();
         if (ReferenceEquals(selectedEngine, _engine))
             return;
 
@@ -691,7 +750,7 @@ public sealed partial class MainWindow : Window
         _itemEngineOverride.Clear();
         _engineFallbackTried.Clear();
         SetTrackSelectingEngine(_engine);
-        _playback = ReferenceEquals(_engine, _vlcEngine) ? _vlcPlayback : _nativePlayback;
+        _playback = ReferenceEquals(_engine, _vlcEngine) ? _vlcPlayback : _nativePlayback!;
         WritePlaybackEnginePreference(ReferenceEquals(_engine, _vlcEngine) ? "LibVLC" : "Native");
         ApplyPlaybackEngineVisuals();
         if (restartCurrentPlayback && _currentSource is not null)
@@ -700,7 +759,7 @@ public sealed partial class MainWindow : Window
 
     private void ApplyPlaybackEngineVisuals()
     {
-        var native = ReferenceEquals(_engine, _nativeEngine);
+        var native = IsNativeEngine(_engine);
         SetPlaybackSurfaceVisibility(_currentPage == ShellPage.Player || _playerPresentation == PlayerPresentation.Compact);
         // Mini player (button + minimize-to-mini setting) is LibVLC-only; the button is hidden
         // under Native by ApplyPlayerLayout so it follows the engine on every layout pass.
@@ -805,7 +864,7 @@ public sealed partial class MainWindow : Window
         var showSurface = visible && (allowCurtain || PlayerVideoCurtain.Visibility != Visibility.Visible);
         var showVlc = showSurface && ReferenceEquals(_engine, _vlcEngine);
         VideoView.Visibility = showVlc ? Visibility.Visible : Visibility.Collapsed;
-        NativePlayerElement.Visibility = showSurface && ReferenceEquals(_engine, _nativeEngine)
+        NativePlayerElement.Visibility = showSurface && IsNativeEngine(_engine)
             ? Visibility.Visible
             : Visibility.Collapsed;
         TraceBackTransition($"playback-surface-state requestedVisible={visible} allowCurtain={allowCurtain} {VideoSurfaceState()}");
@@ -1233,6 +1292,8 @@ public sealed partial class MainWindow : Window
 
     private void AccountNavigation_Click(object sender, RoutedEventArgs args)
     {
+        var timing = new TimingOperation("settings");
+        timing.Mark("click");
         if (_catalogLandingPage.Account is not { } account)
         {
             ShowPage(ShellPage.Setup);
@@ -1241,6 +1302,8 @@ public sealed partial class MainWindow : Window
 
         _accountPage.ShowAccount(account, _catalogLandingPage.LastRefreshAt);
         ShowPage(ShellPage.Account);
+        timing.Mark("opened");
+        TimingFrame.AfterNextFrame(timing, "interactive-frame");
     }
 
     private void CatalogLandingPage_NavigateToSpotlightSettingsRequested(object? sender, EventArgs args)
@@ -1305,6 +1368,8 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowCatalogAsync(CatalogLandingPage.CatalogMode mode, CatalogEntryIntent intent = CatalogEntryIntent.Restore)
     {
+        var navigationTiming = new TimingOperation("navigation", mode.ToString());
+        navigationTiming.Mark("click");
         var returningFromPlayer = _currentPage == ShellPage.Player;
         var generation = Interlocked.Increment(ref _catalogRequestGeneration);
         LaunchDiagnostics.Write($"event=nav.click target={mode} from={_catalogLandingPage.ActiveMode} page={_currentPage}");
@@ -1312,6 +1377,7 @@ public sealed partial class MainWindow : Window
         ShowPage(ShellPage.Catalog, updateTopNavigation: false);
         TraceBackTransition($"show-catalog-after-showpage catalog={CatalogPageArea.Visibility} player={PlayerPage.Visibility}");
         await _catalogLandingPage.PrepareModeAsync(mode, intent);
+        navigationTiming.Mark("mode-prepared");
         if (generation != Volatile.Read(ref _catalogRequestGeneration)) return;
         UpdateTopNavigationState();
 
@@ -1324,17 +1390,23 @@ public sealed partial class MainWindow : Window
             LaunchDiagnostics.SetActiveSecrets(activeConnection);
         if (generation == Volatile.Read(ref _catalogRequestGeneration))
             UpdateTopNavigationState();
+        navigationTiming.Mark("ui-applied");
+        TimingFrame.AfterNextFrame(navigationTiming, "first-frame");
         TraceBackTransition($"show-catalog-complete generation={generation}");
     }
 
     private async void ProviderSetupPage_ConnectionSaved(object? sender, ProviderConnectedEventArgs args)
     {
+        var signInTiming = _providerSetupPage.LastSignInTiming;
+        signInTiming?.Mark("catalog-load-start");
         CancelPlayerSelectionResolution();
         LaunchDiagnostics.SetActiveSecrets(args.Connection);
         _homePage.MarkDataChanged();
         Interlocked.Increment(ref _catalogRequestGeneration);
         ShowPage(ShellPage.Catalog, updateTopNavigation: false);
         await _catalogLandingPage.LoadAsync(args.Account, args.Connection, reason: "account-change");
+        signInTiming?.Mark("catalog-applied");
+        if (signInTiming is not null) TimingFrame.AfterNextFrame(signInTiming, "first-catalog-frame");
         UpdateTopNavigationState();
     }
 
@@ -1928,6 +2000,8 @@ public sealed partial class MainWindow : Window
     {
         CancelFileSizeProbe();
         var selectedChannel = args.Channel;
+        var detailTiming = new TimingOperation("detail", selectedChannel.Source.Kind.ToString());
+        detailTiming.Mark("click");
         var focusBefore = FocusDescriptor(FocusManager.GetFocusedElement(WindowRoot.XamlRoot));
         LaunchDiagnostics.Write($"event=selection.source via={args.Via} input={args.Input} key={args.Key} device={args.Device} focusBefore={focusBefore}");
         var searchActive = args.Via == "search-result" || !string.IsNullOrWhiteSpace(TopSearchBox.Text) ||
@@ -2008,6 +2082,7 @@ public sealed partial class MainWindow : Window
             if (!PlayerSelectionTransitionPolicy.CanApplyResolution(selectionGeneration,
                     Volatile.Read(ref _itemSelectionGeneration), selectionToken.IsCancellationRequested)) return;
             playerVisibleMs = Stopwatch.GetElapsedTime(selectionStartedAt).TotalMilliseconds;
+            detailTiming.Mark("first-frame");
             if (selectionResolved) PlayerSelectionProgress.Visibility = Visibility.Collapsed;
             LogSelectionPerfWhenReady();
         };
@@ -2059,6 +2134,7 @@ public sealed partial class MainWindow : Window
         SetPlayerList(_playerSiblings, selectedChannel);
         UpdateEpisodeNavigationButtons();
         ShowPage(ShellPage.Player);
+        detailTiming.Mark("visible");
         _categoryState?.Exit();
         _categoryFolders = Array.Empty<CatalogCategoryShelfDescriptor>();
         _movieQueueIds = Array.Empty<string>();
@@ -2198,6 +2274,8 @@ public sealed partial class MainWindow : Window
     private async Task OpenSeriesAsync(Channel series, long selectionGeneration,
         bool browseOnly = false, long categoryGeneration = 0)
     {
+        var seriesTiming = new TimingOperation("series", "Series");
+        seriesTiming.Mark("click");
         var startedAt = Stopwatch.GetTimestamp();
         LaunchDiagnostics.Write("event=series.open.start ms=0");
 
@@ -2219,6 +2297,7 @@ public sealed partial class MainWindow : Window
         _seriesOpeningId = series.Id;
         _seriesOpenCancellation = selectionCts;
         ShowSeriesOpenMessage($"Opening {series.DisplayName}…");
+        seriesTiming.Mark("visible");
         try
         {
             SeriesDetails details;
@@ -2249,6 +2328,7 @@ public sealed partial class MainWindow : Window
             }
 
             var episodeCount = details.Seasons.Sum(season => season.Episodes.Count);
+            seriesTiming.Mark("metadata-ready");
             LaunchDiagnostics.Write($"event=series.open.info ms={Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds:0.000} seasons={details.Seasons.Count} episodes={episodeCount}");
             if (selectionGeneration != Volatile.Read(ref _itemSelectionGeneration))
             {
@@ -2300,6 +2380,7 @@ public sealed partial class MainWindow : Window
                 UpdateSeriesFavoriteButton(_catalogRepository.IsFavorite(account, CatalogItemType.Series, series.Id));
                 _currentSeriesMetadata = details.Metadata;
                 _playerSeriesSeasons = details.Seasons;
+                seriesTiming.Mark("episodes-loaded");
                 RecordSeriesFinalEpisode(account, series.Id, details.Seasons);
                 ApplyMetadataToChannel(series, CatalogItemType.Series, details.Metadata);
                 SetPlayerMetadata(details.Metadata ?? new CatalogMetadata(), CatalogItemType.Series);
@@ -3333,6 +3414,8 @@ public sealed partial class MainWindow : Window
         bool engineFallbackAttempt = false,
         PlayerResetEntryKind entryKind = PlayerResetEntryKind.FreshStart)
     {
+        _playbackTiming = new TimingOperation("playback", source.Kind.ToString());
+        _playbackTiming.Mark("click");
         if ((isRecovery || entryKind == PlayerResetEntryKind.AutoplayNext) && ShouldStopBeforeStartingNextItem())
             return;
         var itemKey = PlaybackItemKey(source);
@@ -3515,9 +3598,11 @@ public sealed partial class MainWindow : Window
                             // Time spent queued behind an earlier start/stop (the handoff gate is not cancellable
                             // while stopping) shows up here as a large gateWaitMs.
                             LaunchDiagnostics.Write($"event=playback.handoff stage=gate-acquired generation={generation} gateWaitMs={Stopwatch.GetElapsedTime(handoffStartedAt).TotalMilliseconds:0}");
+                            _playbackTiming?.Mark("gate-acquired");
                             if (!IsCurrentPlaybackStart(generation, sessionCts)) return;
                             var stopStartedAt = Stopwatch.GetTimestamp();
                             await StopBothPlaybackEnginesAsync();
+                            _playbackTiming?.Mark("stop-complete");
                             LaunchDiagnostics.Write(
                                 $"event=playback.handoff-stopped generation={generation} stopMs={Stopwatch.GetElapsedTime(stopStartedAt).TotalMilliseconds:0} hostVisible={SelectedPlaybackHost.Visibility} hostLoaded={SelectedPlaybackHost.IsLoaded.ToString().ToLowerInvariant()} hostSize={SelectedPlaybackHostSize()} playerPage={PlayerPage.Visibility}");
                             if (!IsCurrentPlaybackStart(generation, sessionCts)) return;
@@ -3550,6 +3635,7 @@ public sealed partial class MainWindow : Window
                             if (preOpenFailure is { } failure)
                                 return Task.FromResult(failure);
                             LaunchDiagnostics.Write($"event=playback.handoff stage=engine-open generation={generation} sinceClickMs={Stopwatch.GetElapsedTime(handoffStartedAt).TotalMilliseconds:0}");
+                            _playbackTiming?.Mark("open-start");
                             _diagnosticOpenStartedAt = Stopwatch.GetTimestamp();
                             return OpenPlaybackWithTimeoutAsync(playSource, sessionCts.Token);
                         }),
@@ -3670,7 +3756,7 @@ public sealed partial class MainWindow : Window
         {
             // The selected engine exhausted its attempts; the other player may handle the format or connection.
             _engineFallbackTried.Add(itemKey);
-            var otherEngine = ReferenceEquals(_engine, _vlcEngine) ? (IPlaybackEngine)_nativeEngine : _vlcEngine;
+            var otherEngine = ReferenceEquals(_engine, _vlcEngine) ? (IPlaybackEngine)GetNativeEngine() : _vlcEngine;
             if (!isRecovery)
                 WritePendingPlaybackTarget(generation);
             LaunchDiagnostics.Write($"event=playback.fallback from={engineName} to={EngineLabel(otherEngine)} reason={result}");
@@ -3900,9 +3986,13 @@ public sealed partial class MainWindow : Window
 
     private async Task StopBothPlaybackEnginesAsync()
     {
-        TraceBackTransition($"engine-stop-both-begin vlcPlaying={_vlcEngine.IsPlaying} nativePlaying={_nativeEngine.IsPlaying}");
-        await Task.WhenAll(TimedStopAsync("LibVLC", _vlcPlayback), TimedStopAsync("Native", _nativePlayback));
-        TraceBackTransition($"engine-stop-both-complete vlcPlaying={_vlcEngine.IsPlaying} nativePlaying={_nativeEngine.IsPlaying}");
+        var nativePlayback = _nativePlayback;
+        TraceBackTransition($"engine-stop-both-begin vlcPlaying={_vlcEngine.IsPlaying} nativePlaying={nativePlayback is not null && _nativeEngine!.IsPlaying}");
+        if (nativePlayback is null)
+            await TimedStopAsync("LibVLC", _vlcPlayback);
+        else
+            await Task.WhenAll(TimedStopAsync("LibVLC", _vlcPlayback), TimedStopAsync("Native", nativePlayback));
+        TraceBackTransition($"engine-stop-both-complete vlcPlaying={_vlcEngine.IsPlaying} nativePlaying={_nativeEngine?.IsPlaying ?? false}");
     }
 
     // A stop that blocks delays the next open (the handoff gate is held meanwhile), so a slow one is
@@ -3970,7 +4060,7 @@ public sealed partial class MainWindow : Window
         Volatile.Write(ref _engine, target);
         LaunchDiagnostics.SetAppContext(EngineLabel(_engine), _selectedTheme.ToString());
         SetTrackSelectingEngine(_engine);
-        _playback = ReferenceEquals(target, _vlcEngine) ? _vlcPlayback : _nativePlayback;
+        _playback = ReferenceEquals(target, _vlcEngine) ? _vlcPlayback : _nativePlayback!;
         ApplyPlaybackEngineVisuals();
     }
 
@@ -3989,6 +4079,8 @@ public sealed partial class MainWindow : Window
 
     private async Task LoadPlayerMetadataAsync(Channel channel, CatalogItemType type)
     {
+        var metadataTiming = new TimingOperation("detail.metadata", type.ToString());
+        metadataTiming.Mark("start");
         var generation = Interlocked.Increment(ref _metadataGeneration);
         var playerEntryTraceId = Volatile.Read(ref _playerEntryTraceId);
         var account = _catalogLandingPage.Account;
@@ -4021,6 +4113,7 @@ public sealed partial class MainWindow : Window
             metadata ??= new CatalogMetadata();
             ApplyMetadataToChannel(channel, type, metadata);
             SetPlayerMetadata(metadata, type);
+            metadataTiming.Mark("ready");
         }
         catch
         {
@@ -4067,7 +4160,8 @@ public sealed partial class MainWindow : Window
         var ownsKey = false;
         try
         {
-            if (_vlcEngine.IsPlaying || _vlcEngine.IsBuffering || _nativeEngine.IsPlaying || _nativeEngine.IsBuffering)
+            if (_vlcEngine.IsPlaying || _vlcEngine.IsBuffering ||
+                (_nativeEngine is { } native && (native.IsPlaying || native.IsBuffering)))
             { reason = "active_stream"; return; }
             if (!FileSizeProbePolicy.ShouldProbeOnOpen(source.Kind, null)) { reason = "unsupported_kind"; return; }
             if (channel is null || source.DirectUri is null) { reason = "no_uri"; return; }
@@ -4892,6 +4986,7 @@ public sealed partial class MainWindow : Window
             !_isHeldSeeking && _pendingResumePosition is null)
         {
             _diagnosticFirstProgressReported = true;
+            _playbackTiming?.Mark("first-progress");
             LaunchDiagnostics.Write($"event=playback.first_progress generation={_activePlaybackSessionGeneration} positionMs={timeline.PositionMilliseconds} elapsedMs={Stopwatch.GetElapsedTime(_diagnosticOpenStartedAt).TotalMilliseconds:0} qualification=positive-position-advance visibleFrame=unverified");
         }
         if (sessionIsCurrent && timeline.PositionMilliseconds > _diagnosticLastPosition)
@@ -5159,7 +5254,7 @@ public sealed partial class MainWindow : Window
             }
         }
         else return;
-        LaunchDiagnostics.Write($"event=resume.save kind={type} positionMs={position} completed={(!forceInProgress && _engine.IsEnded).ToString().ToLowerInvariant()}");
+        LaunchDiagnostics.Write($"event=resume.save kind={type} positionMs={position} completed={(!forceInProgress && _engine.IsEnded).ToString().ToLowerInvariant()} forced={force.ToString().ToLowerInvariant()}");
         _lastResumeSavedAt = now;
     }
 
@@ -5382,7 +5477,7 @@ public sealed partial class MainWindow : Window
 
     private void NativeEngine_PlaybackFailed(PlaybackSessionToken session)
     {
-        if (_sleepTimerEnded || !ReferenceEquals(_engine, _nativeEngine) || _nativeEngine.CurrentSession != session) return;
+        if (_sleepTimerEnded || _engine is not FFmpegInteropPlaybackEngine native || native.CurrentSession != session) return;
         var callbackGeneration = Volatile.Read(ref _activePlaybackSessionGeneration);
         WindowRoot.DispatcherQueue.TryEnqueue(() =>
         {
@@ -5713,7 +5808,7 @@ public sealed partial class MainWindow : Window
 
     private void MiniPlayerButton_Click(object sender, RoutedEventArgs args)
     {
-        if (ReferenceEquals(_engine, _nativeEngine) || _currentSource is null) return;
+        if (IsNativeEngine(_engine) || _currentSource is null) return;
         if (_isCinemaMode)
         {
             EnterWindowMiniPlayer(explicitCinemaButton: true);
@@ -5962,6 +6057,8 @@ public sealed partial class MainWindow : Window
 
     private void RunWindowMiniTransition(Action apply)
     {
+        var timing = new TimingOperation(_windowState.IsWindowMini ? "mini-exit" : "mini-enter");
+        timing.Mark("click");
         _windowMiniTransitionInProgress = true;
         var visual = ElementCompositionPreview.GetElementVisual(PlayerPage);
         var compositor = visual.Compositor;
@@ -5979,6 +6076,8 @@ public sealed partial class MainWindow : Window
                 apply();
                 PlayerPage.Opacity = 1;
                 WindowRoot.UpdateLayout();
+                timing.Mark("layout-applied");
+                TimingFrame.AfterNextFrame(timing, "layout-stable");
                 FadeIn(PlayerPage);
             }
             finally
@@ -5992,7 +6091,7 @@ public sealed partial class MainWindow : Window
 
     private void SetPlayerPresentation(PlayerPresentation presentation)
     {
-        if (presentation == PlayerPresentation.Compact && ReferenceEquals(_engine, _nativeEngine))
+        if (presentation == PlayerPresentation.Compact && IsNativeEngine(_engine))
             return;
         _playerPresentation = presentation;
         _playerChromePointerOver = false;
@@ -6616,7 +6715,7 @@ public sealed partial class MainWindow : Window
         CinemaTitleStrip.Visibility = cinema ? Visibility.Visible : Visibility.Collapsed;
         CompactChrome.Visibility = compact ? Visibility.Visible : Visibility.Collapsed;
         SetWindowMiniCompactControls(_windowState.IsWindowMini);
-        MiniPlayerButton.Visibility = compact || ReferenceEquals(_engine, _nativeEngine)
+        MiniPlayerButton.Visibility = compact || IsNativeEngine(_engine)
             ? Visibility.Collapsed
             : Visibility.Visible;
         ToolTipService.SetToolTip(MiniPlayerButton, cinema ? "Mini player (always on top)" : "Mini player");
@@ -6722,7 +6821,11 @@ public sealed partial class MainWindow : Window
         _heldSeekTimer.Tick -= HeldSeekTimer_Tick;
         Activated -= MainWindow_Activated;
         _vlcEngine.StateChanged -= VlcEngine_StateChanged;
-        _nativeEngine.PlaybackFailed -= NativeEngine_PlaybackFailed;
+        if (_nativeEngine is { } nativeEngine)
+        {
+            nativeEngine.PlaybackFailed -= NativeEngine_PlaybackFailed;
+            nativeEngine.LifecycleEvent -= LaunchDiagnostics.Write;
+        }
         _catalogLandingPage.RefreshStateChanged -= CatalogLandingPage_RefreshStateChanged;
         _accountPage.MinimizeToMiniModeChanged -= AccountPage_MinimizeToMiniModeChanged;
         _accountPage.CinemaEscapeChanged -= AccountPage_CinemaEscapeChanged;
@@ -6782,7 +6885,9 @@ public sealed partial class MainWindow : Window
 
         try
         {
-            if (WindowCloseRequestPolicy.StageTimeout(Stopwatch.GetElapsedTime(_closeRequestedAt),
+            if (_nativeEngine is null)
+                LaunchDiagnostics.Write("event=window.close-stage stage=native-dispose skipped=not-created");
+            else if (WindowCloseRequestPolicy.StageTimeout(Stopwatch.GetElapsedTime(_closeRequestedAt),
                     WindowCloseRequestPolicy.DisposeStageMaximum) is { } timeout)
                 await _nativeEngine.DisposeAsync().AsTask().WaitAsync(timeout);
             else
@@ -6800,6 +6905,8 @@ public sealed partial class MainWindow : Window
         {
             LogCloseStage("dispose", stageStartedAt);
             LaunchDiagnostics.Write($"event=window.close-complete utc={DateTimeOffset.UtcNow:O} totalMs={Stopwatch.GetElapsedTime(_closeRequestedAt).TotalMilliseconds:0}");
+            _closeTiming?.Mark("complete");
+            LaunchDiagnostics.Flush(TimeSpan.FromMilliseconds(900));
             // WinUI's process can outlive its last window while LibVLC owns threads.
             // Both engines have had a bounded stop/dispose opportunity above.
             Environment.Exit(0);

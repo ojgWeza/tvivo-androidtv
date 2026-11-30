@@ -19,6 +19,7 @@ public sealed partial class ProviderSetupPage : UserControl
     }
 
     public event EventHandler<ProviderConnectedEventArgs>? ConnectionSaved;
+    internal TimingOperation? LastSignInTiming { get; private set; }
 
     public void ClearCredentials()
     {
@@ -54,6 +55,8 @@ public sealed partial class ProviderSetupPage : UserControl
 
     private async void Connect_Click(object sender, RoutedEventArgs args)
     {
+        var timing = new TimingOperation("sign-in");
+        timing.Mark("submit");
         ErrorText.Visibility = Visibility.Collapsed;
         if (string.IsNullOrWhiteSpace(HostBox.Text) || string.IsNullOrWhiteSpace(UsernameBox.Text) || string.IsNullOrEmpty(PasswordBox.Password))
         {
@@ -78,6 +81,7 @@ public sealed partial class ProviderSetupPage : UserControl
             try
             {
                 result = await _provider.AuthenticateAsync(connection);
+                timing.Mark("auth-response");
             }
             catch (Exception exception)
             {
@@ -95,6 +99,7 @@ public sealed partial class ProviderSetupPage : UserControl
             {
                 connection = connection with { AccountId = result.Account.AccountId };
                 await _credentialStore.SaveAsync(connection);
+                timing.Mark("credentials-stored");
             }
             catch (Exception exception)
             {
@@ -102,6 +107,7 @@ public sealed partial class ProviderSetupPage : UserControl
                 return;
             }
 
+            LastSignInTiming = timing;
             ConnectionSaved?.Invoke(this, new ProviderConnectedEventArgs(connection, result.Account));
         }
         finally

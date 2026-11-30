@@ -20,7 +20,7 @@ public sealed class LaunchDiagnosticsTests : IDisposable
     {
         LaunchDiagnostics.Write("Opening https://private.example/watch?token=secret");
 
-        var log = File.ReadAllText(LaunchDiagnostics.LogPath);
+        var log = ReadLog();
         Assert.Contains("[redacted-url]", log, StringComparison.Ordinal);
         Assert.DoesNotContain("private.example", log, StringComparison.Ordinal);
         Assert.DoesNotContain("token=secret", log, StringComparison.Ordinal);
@@ -31,7 +31,7 @@ public sealed class LaunchDiagnosticsTests : IDisposable
     {
         LaunchDiagnostics.Write("username=alice password:secret accountid=123 account_id:456");
 
-        var log = File.ReadAllText(LaunchDiagnostics.LogPath);
+        var log = ReadLog();
         Assert.Equal(4, log.Split("[redacted-field]", StringSplitOptions.None).Length - 1);
         Assert.DoesNotContain("alice", log, StringComparison.Ordinal);
         Assert.DoesNotContain("secret", log, StringComparison.Ordinal);
@@ -44,7 +44,7 @@ public sealed class LaunchDiagnosticsTests : IDisposable
     {
         LaunchDiagnostics.Write("event=playback.target kind=Movie title=\"Example\" itemRef=89abcdef engine=Native");
 
-        var log = File.ReadAllText(LaunchDiagnostics.LogPath);
+        var log = ReadLog();
         Assert.Contains("itemRef=89abcdef", log, StringComparison.Ordinal);
         Assert.DoesNotContain("[redacted-field]", log, StringComparison.Ordinal);
     }
@@ -54,7 +54,7 @@ public sealed class LaunchDiagnosticsTests : IDisposable
     {
         LaunchDiagnostics.Write(new string('x', 5000));
 
-        var log = File.ReadAllText(LaunchDiagnostics.LogPath);
+        var log = ReadLog();
         Assert.Contains(new string('x', 4096) + "[truncated]", log, StringComparison.Ordinal);
         Assert.DoesNotContain(new string('x', 4097), log, StringComparison.Ordinal);
     }
@@ -65,6 +65,7 @@ public sealed class LaunchDiagnosticsTests : IDisposable
         for (var i = 0; i < 260; i++)
             LaunchDiagnostics.Write(new string('x', 4096));
 
+        FlushLog();
         Assert.True(File.Exists(LaunchDiagnostics.LogPath + ".1"));
         Assert.InRange(new FileInfo(LaunchDiagnostics.LogPath).Length, 1, 1024 * 1024);
         Assert.InRange(new FileInfo(LaunchDiagnostics.LogPath + ".1").Length, 1, 1024 * 1024);
@@ -83,7 +84,7 @@ public sealed class LaunchDiagnosticsTests : IDisposable
             LaunchDiagnostics.WriteException("Playback failed", exception);
         }
 
-        var log = File.ReadAllText(LaunchDiagnostics.LogPath);
+        var log = ReadLog();
         Assert.Contains("Playback failed", log, StringComparison.Ordinal);
         Assert.Contains("InvalidOperationException (message omitted)", log, StringComparison.Ordinal);
         Assert.DoesNotContain("Decoder failed", log, StringComparison.Ordinal);
@@ -105,7 +106,7 @@ public sealed class LaunchDiagnosticsTests : IDisposable
             LaunchDiagnostics.WriteExceptionDetails("Launch failed", exception);
         }
 
-        var log = File.ReadAllText(LaunchDiagnostics.LogPath);
+        var log = ReadLog();
         Assert.Contains("Launch failed", log, StringComparison.Ordinal);
         Assert.Contains("InvalidOperationException (message omitted)", log, StringComparison.Ordinal);
         Assert.DoesNotContain("Decoder failed", log, StringComparison.Ordinal);
@@ -119,7 +120,7 @@ public sealed class LaunchDiagnosticsTests : IDisposable
     {
         LaunchDiagnostics.WriteException("Authentication failed", new InvalidOperationException("bare-host.example alice secret"));
 
-        var log = File.ReadAllText(LaunchDiagnostics.LogPath);
+        var log = ReadLog();
         Assert.Contains("Exception before account registration: InvalidOperationException (message omitted)", log, StringComparison.Ordinal);
         Assert.DoesNotContain("bare-host.example", log, StringComparison.Ordinal);
         Assert.DoesNotContain("alice secret", log, StringComparison.Ordinal);
@@ -139,7 +140,7 @@ public sealed class LaunchDiagnosticsTests : IDisposable
         LaunchDiagnostics.SetActiveSecrets(new ProviderConnection(new ProviderEndpoint("http", "private.example", 8080), "alice", "p@ss"));
         LaunchDiagnostics.Write(message);
 
-        var disk = File.ReadAllText(LaunchDiagnostics.LogPath);
+        var disk = ReadLog();
         var export = LaunchDiagnostics.ExportRecent();
         foreach (var output in new[] { disk, export })
         {
@@ -157,7 +158,7 @@ public sealed class LaunchDiagnosticsTests : IDisposable
     {
         LaunchDiagnostics.SetActiveSecrets(new ProviderConnection(new ProviderEndpoint("http", "private.example", 8080), "alice", "p@ss"));
         LaunchDiagnostics.Write("session marker");
-        var marker = File.ReadAllLines(LaunchDiagnostics.LogPath)[0];
+        var marker = ReadLog().Split(Environment.NewLine)[0];
         var prefix = marker[..marker.IndexOf("session marker", StringComparison.Ordinal)];
         File.AppendAllText(LaunchDiagnostics.LogPath, prefix + "Location: /series/alice/p%40ss/42.mkv" + Environment.NewLine);
 
@@ -220,7 +221,7 @@ public sealed class LaunchDiagnosticsTests : IDisposable
         Action<string> engineLifecycle = LaunchDiagnostics.Write;
         engineLifecycle("event=playback.native.warning level=Warning message=Location: /series/alice/p%40ss/42.mkv");
 
-        foreach (var output in new[] { File.ReadAllText(LaunchDiagnostics.LogPath), LaunchDiagnostics.ExportRecent() })
+        foreach (var output in new[] { ReadLog(), LaunchDiagnostics.ExportRecent() })
         {
             Assert.DoesNotContain("alice", output, StringComparison.Ordinal);
             Assert.DoesNotContain("p%40ss", output, StringComparison.Ordinal);
@@ -229,11 +230,20 @@ public sealed class LaunchDiagnosticsTests : IDisposable
         }
     }
 
+    private static void FlushLog() => LaunchDiagnostics.Flush(TimeSpan.FromSeconds(10));
+
+    private static string ReadLog()
+    {
+        FlushLog();
+        return File.ReadAllText(LaunchDiagnostics.LogPath);
+    }
+
     private static void ThrowDiagnosticFailure() =>
         throw new InvalidOperationException("Decoder failed at https://private.example/watch?password=secret");
 
     public void Dispose()
     {
+        FlushLog();
         LaunchDiagnostics.ClearActiveSecrets();
         LaunchDiagnostics.LogPath = _originalLogPath;
         if (Directory.Exists(_testDirectory)) Directory.Delete(_testDirectory, recursive: true);

@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using System.Diagnostics;
 using System.Text.RegularExpressions;
 using Tvivo.Core;
 
@@ -32,13 +33,25 @@ public sealed class SqliteCatalogRepository : IDisposable
     private static readonly Regex EmptyBrackets = new(@"[\(\[][\s\-:|]*[\)\]]", RegexOptions.Compiled);
     private static readonly Regex Whitespace = new(@"\s+", RegexOptions.Compiled);
     private readonly string _connectionString;
+    private readonly Action<string, string, long, long>? _timing;
 
-    public SqliteCatalogRepository(string? databasePath = null)
+    public SqliteCatalogRepository(string? databasePath = null, Action<string, string, long, long>? timing = null)
     {
+        _timing = timing;
+        var started = Stopwatch.GetTimestamp();
+        var step = started;
+        void Mark(string phase, string operation = "repository")
+        {
+            var now = Stopwatch.GetTimestamp();
+            timing?.Invoke(operation, phase, (long)Stopwatch.GetElapsedTime(started, now).TotalMilliseconds,
+                (long)Stopwatch.GetElapsedTime(step, now).TotalMilliseconds);
+            step = now;
+        }
         databasePath ??= TvivoDataPaths.For("winui-catalog.sqlite");
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(databasePath))!);
         _connectionString = new SqliteConnectionStringBuilder { DataSource = databasePath }.ToString();
         using var connection = Open();
+        Mark("open");
         using (var parserVersion = connection.CreateCommand())
         {
             parserVersion.CommandText = "CREATE TABLE IF NOT EXISTS catalog_parser_versions(account_id TEXT NOT NULL,type TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(account_id,type))";
@@ -142,6 +155,18 @@ public sealed class SqliteCatalogRepository : IDisposable
         using var finalEpisode = connection.CreateCommand();
         finalEpisode.CommandText = "CREATE TABLE IF NOT EXISTS series_final_episode(account_id TEXT NOT NULL,series_id TEXT NOT NULL,episode_id TEXT NOT NULL,PRIMARY KEY(account_id,series_id))";
         finalEpisode.ExecuteNonQuery();
+        // Every "recently added" query asks for the account's oldest first_indexed_at (three times).
+        // Without this index each of those reads every item of the account. Index only: no schema version change.
+        using (var firstIndexed = connection.CreateCommand())
+        {
+            firstIndexed.CommandText = "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name IN ('account_id','first_indexed_at')";
+            if (Convert.ToInt64(firstIndexed.ExecuteScalar()) == 2)
+            {
+                firstIndexed.CommandText = "CREATE INDEX IF NOT EXISTS items_first_indexed ON items(account_id,first_indexed_at)";
+                firstIndexed.ExecuteNonQuery();
+            }
+        }
+        Mark("schema");
     }
 
     private static void MigrateMediaProgress(SqliteConnection connection)
@@ -439,6 +464,8 @@ public sealed class SqliteCatalogRepository : IDisposable
     public bool ReplaceSnapshot(ProviderAccount account, CatalogItemType type, IReadOnlyList<ChannelGroup> groups, IReadOnlyList<Channel> channels, DateTimeOffset? successAt = null)
     {
         using var phase = PerfScope.BeginPhase("sqliteUpsertTransaction");
+        var started = Stopwatch.GetTimestamp();
+        var step = started;
         var typeName = TypeName(type);
         using var connection = Open();
         using var transaction = connection.BeginTransaction();
@@ -467,6 +494,10 @@ public sealed class SqliteCatalogRepository : IDisposable
         Execute(connection, transaction, "INSERT INTO catalog_refresh_state(account_id,type,last_success_utc_ms) VALUES($a,$type,$at) ON CONFLICT(account_id,type) DO UPDATE SET last_success_utc_ms=excluded.last_success_utc_ms",
             ("$a", account.AccountId), ("$type", typeName), ("$at", (successAt ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds()));
         transaction.Commit();
+        var committed = Stopwatch.GetTimestamp();
+        _timing?.Invoke($"catalog.refresh.{typeName}", "commit",
+            (long)Stopwatch.GetElapsedTime(started, committed).TotalMilliseconds,
+            (long)Stopwatch.GetElapsedTime(step, committed).TotalMilliseconds);
         return true;
     }
 

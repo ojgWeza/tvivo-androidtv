@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Collections.Concurrent;
 using Tvivo.Core;
 using Tvivo.Infrastructure;
 using Tvivo.Playback;
@@ -35,6 +36,7 @@ public partial class App : Application
 
     public App()
     {
+        TimingOperation.UiDispatcherQueue = TimingOperation.GetCurrentDispatcherQueue();
         LaunchDiagnostics.Write("App constructor entered");
         LaunchDiagnostics.Write($"event=app.version version={typeof(App).Assembly.GetName().Version}");
         PerfToggles.LogStartup(LaunchDiagnostics.Write);
@@ -72,6 +74,8 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        var launchTiming = new TimingOperation("startup.launch");
+        launchTiming.Mark("begin");
         try
         {
             var mutexName = SingleInstanceGuard.GetMutexName(Environment.GetEnvironmentVariable("TVIVO_DATA_ROOT"));
@@ -92,10 +96,13 @@ public partial class App : Application
                 NetworkTally.StartPeriodicLog(TimeSpan.FromSeconds(30));
             }
             _window ??= new MainWindow();
+            launchTiming.Mark("window-constructed");
             ((MainWindow)_window).WriteAppStartDiagnostics();
             ((MainWindow)_window).PrepareForActivation();
             LaunchDiagnostics.Write("MainWindow constructed; startup window state applied; activating");
             _window.Activate();
+            launchTiming.Mark("activated");
+            TimingFrame.AfterNextFrame(launchTiming, "first-frame");
 #if DEBUG && TVIVO_SCOUT
             Scout.Adapters.WinUI.ProbeHost.Start(_window);
 #endif
@@ -113,7 +120,8 @@ public partial class App : Application
         services.AddSingleton<ICatalogProvider>(_ => new XtreamCatalogProvider(epgLog: LaunchDiagnostics.Write));
         services.AddSingleton<IEpgProvider>(sp => (IEpgProvider)sp.GetRequiredService<ICatalogProvider>());
         services.AddSingleton<EpgCoordinator>();
-        services.AddSingleton<SqliteCatalogRepository>();
+        services.AddSingleton(sp => new SqliteCatalogRepository(timing: (operation, phase, ms, stepMs) =>
+            LaunchDiagnostics.Write($"event=timing op={operation} phase={phase} ms={ms} stepMs={stepMs} uiThread={TimingOperation.IsUiThread.ToString().ToLowerInvariant()}")));
         services.AddSingleton<IFileSizeProbe>(_ => new HttpFileSizeProbe(log: LaunchDiagnostics.Write));
         services.AddSingleton<SpotlightSettingsService>();
         services.AddSingleton<CatalogRefreshService>();
@@ -128,7 +136,7 @@ public partial class App : Application
         if (args.ExceptionObject is Exception exception)
             LaunchDiagnostics.WriteException($"Unhandled exception (terminating={args.IsTerminating})", exception);
         else
-            LaunchDiagnostics.Write($"Unhandled exception (terminating={args.IsTerminating})");
+            LaunchDiagnostics.WriteUnhandled($"Unhandled exception (terminating={args.IsTerminating})");
     }
 
     private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs args)
@@ -141,6 +149,16 @@ public partial class App : Application
 internal static class LaunchDiagnostics
 {
     private static readonly object Sync = new();
+    private static readonly BlockingCollection<LogItem> Pending = new(512);
+    private static readonly Task Writer = Task.Factory.StartNew(WriteLoop, CancellationToken.None,
+        TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    private static readonly string[] Breadcrumbs = new string[60];
+    private static int _breadcrumbNext;
+    private static int _breadcrumbCount;
+    private static int _droppedLines;
+    private static readonly bool VerboseDiagnostics = Environment.GetEnvironmentVariable("TVIVO_DIAG") == "1";
+    private static long _lastResumeLogAt;
+    private static long _lastArtworkLogAt;
     private static readonly SecretScrubber Scrubber = new();
     private static readonly string SessionId = Guid.NewGuid().ToString("N");
     private const long MaxLogBytes = 1024 * 1024;
@@ -197,29 +215,129 @@ internal static class LaunchDiagnostics
 
     public static void Write(string message)
     {
+        if (message.Contains("event=perf.artwork", StringComparison.Ordinal) &&
+            (!VerboseDiagnostics || !Throttle(ref _lastArtworkLogAt, TimeSpan.FromSeconds(60)))) return;
+        if (message.Contains("event=resume.save", StringComparison.Ordinal) &&
+            !message.Contains("forced=true", StringComparison.Ordinal) &&
+            !Throttle(ref _lastResumeLogAt, TimeSpan.FromSeconds(60))) return;
+        if (!VerboseDiagnostics && IsSuppressed(message)) return;
         var safeMessage = Sanitize(message);
         var line = $"{DateTimeOffset.Now:O} session={SessionId} {safeMessage}{Environment.NewLine}";
         Debug.Write(line);
 #if DEBUG
         SentryBridge.OnLog(safeMessage);
 #endif
+        if (!Pending.TryAdd(new LogItem(line, null, LogPath))) Interlocked.Increment(ref _droppedLines);
+    }
+
+    private static bool IsSuppressed(string message)
+    {
+        if (message.Contains("event=window.move", StringComparison.Ordinal) ||
+            message.Contains("event=wheelprobe", StringComparison.Ordinal) && !message.Contains("event=wheelprobe.start", StringComparison.Ordinal) ||
+            message.Contains("event=keyprobe", StringComparison.Ordinal) ||
+            message.Contains(".cursor-", StringComparison.Ordinal) || message.Contains("event=cinema.cursor", StringComparison.Ordinal))
+            return true;
+        return false;
+    }
+
+    private static bool Throttle(ref long last, TimeSpan interval)
+    {
+        var now = Environment.TickCount64;
+        while (true)
+        {
+            var previous = Volatile.Read(ref last);
+            if (now - previous < interval.TotalMilliseconds) return false;
+            if (Interlocked.CompareExchange(ref last, now, previous) == previous) return true;
+        }
+    }
+
+    private static void WriteCrash(string message)
+    {
+        FlushCrashQueue();
+        WriteCrashNow(message);
+    }
+
+    private static void WriteCrashNow(string message)
+    {
+        var safeMessage = Sanitize(message);
+        var line = $"{DateTimeOffset.Now:O} session={SessionId} {safeMessage}{Environment.NewLine}";
+        Debug.Write(line);
+#if DEBUG
+        SentryBridge.OnLog(safeMessage);
+#endif
+        Append(line, LogPath);
+    }
+
+    internal static bool IsVerboseDiagnosticsEnabled => VerboseDiagnostics;
+
+    internal static void Breadcrumb(string value)
+    {
+        var safe = Sanitize(value);
+        lock (Breadcrumbs)
+        {
+            Breadcrumbs[_breadcrumbNext] = $"{DateTimeOffset.Now:O} {safe}";
+            _breadcrumbNext = (_breadcrumbNext + 1) % Breadcrumbs.Length;
+            _breadcrumbCount = Math.Min(_breadcrumbCount + 1, Breadcrumbs.Length);
+        }
+    }
+
+    private static void WriteLoop()
+    {
+        foreach (var item in Pending.GetConsumingEnumerable())
+        {
+            if (item.Line is not null) Append(item.Line, item.Path);
+            item.Flushed?.TrySetResult();
+        }
+    }
+
+    private static void Append(string line, string path)
+    {
         try
         {
             lock (Sync)
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
-                DiagnosticLogRotation.RotateIfNeeded(LogPath, Encoding.UTF8.GetByteCount(line), MaxLogBytes);
-                File.AppendAllText(LogPath, line);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                DiagnosticLogRotation.RotateIfNeeded(path, Encoding.UTF8.GetByteCount(line), MaxLogBytes);
+                File.AppendAllText(path, line);
             }
         }
-        catch
-        {
-            Debug.WriteLine("Unable to write tvivo-launch.log");
-        }
+        catch { Debug.WriteLine("Unable to write tvivo-launch.log"); }
     }
+
+    internal static void Flush(TimeSpan timeout)
+        => FlushCore(timeout);
+
+    private static void FlushCrashQueue()
+        => FlushCore(TimeSpan.FromSeconds(2)); // a stuck writer must never block the crash line
+
+    private static void FlushCore(TimeSpan timeout)
+    {
+        if (Task.CurrentId == Writer.Id) return;
+        var dropped = Interlocked.Exchange(ref _droppedLines, 0);
+        if (dropped > 0)
+        {
+            if (timeout == Timeout.InfiniteTimeSpan)
+                WriteCrashNow($"event=diagnostics.dropped count={dropped}");
+            else
+            {
+                var safeMessage = Sanitize($"event=diagnostics.dropped count={dropped}");
+                var line = $"{DateTimeOffset.Now:O} session={SessionId} {safeMessage}{Environment.NewLine}";
+                if (!Pending.TryAdd(new LogItem(line, null, LogPath))) Interlocked.Add(ref _droppedLines, dropped);
+            }
+        }
+        var flushed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var barrier = new LogItem(null, flushed, LogPath);
+        if (timeout == Timeout.InfiniteTimeSpan) Pending.Add(barrier);
+        else if (!Pending.TryAdd(barrier, timeout)) return;
+        if (timeout == Timeout.InfiniteTimeSpan) flushed.Task.GetAwaiter().GetResult();
+        else flushed.Task.Wait(timeout);
+    }
+
+    private sealed record LogItem(string? Line, TaskCompletionSource? Flushed, string Path);
 
     public static string ExportRecent()
     {
+        Flush(TimeSpan.FromSeconds(2)); // the newest lines may still be queued
         lock (Sync)
         {
             try
@@ -279,32 +397,94 @@ internal static class LaunchDiagnostics
 
     public static void WriteException(string message, Exception exception)
     {
+        FlushCrashQueue();
         var label = Scrubber.HasActiveSecrets ? message : "Exception before account registration";
-        Write($"{label}: {exception.GetType().Name} (message omitted)");
+        WriteCrash($"{label}: {exception.GetType().Name} (message omitted)");
+    }
+
+    internal static void WriteUnhandled(string message)
+    {
+        FlushCrashQueue();
+        WriteCrash(message);
     }
 
     public static void WriteXamlFailure(string? message, Exception? exception)
     {
+        FlushCrashQueue();
         // The text is kept only once the scrubber knows the account secrets; addresses are always removed.
         var text = !Scrubber.HasActiveSecrets ? "(message omitted)" :
             System.Text.RegularExpressions.Regex.Replace(message ?? string.Empty, @"[a-zA-Z]+://\S+", "<url>")
                 .ReplaceLineEndings(" | ");
         if (text.Length > 800) text = text[..800];
-        Write($"event=crash.xaml type={exception?.GetType().Name ?? "unknown"} hresult=0x{exception?.HResult ?? 0:X8} message={text}");
+        WriteCrash($"event=crash.xaml type={exception?.GetType().Name ?? "unknown"} hresult=0x{exception?.HResult ?? 0:X8} message={text}");
         var stack = exception?.StackTrace?.ReplaceLineEndings(" | ");
         if (!string.IsNullOrWhiteSpace(stack) && Scrubber.HasActiveSecrets)
-            Write($"event=crash.xaml.stack {(stack.Length > 1500 ? stack[..1500] : stack)}");
+            WriteCrash($"event=crash.xaml.stack {(stack.Length > 1500 ? stack[..1500] : stack)}");
+        lock (Breadcrumbs)
+        {
+            var start = (_breadcrumbNext - _breadcrumbCount + Breadcrumbs.Length) % Breadcrumbs.Length;
+            for (var index = 0; index < _breadcrumbCount; index++)
+                Append($"{DateTimeOffset.Now:O} session={SessionId} event=crash.breadcrumb {Breadcrumbs[(start + index) % Breadcrumbs.Length]}{Environment.NewLine}", LogPath);
+        }
+        FlushCrashQueue();
     }
 
     public static void WriteExceptionDetails(string message, Exception exception)
     {
+        Flush(TimeSpan.FromMilliseconds(750));
         WriteException(message, exception);
         var label = Scrubber.HasActiveSecrets ? message : "Exception before account registration";
-        Write($"{label} hresult: 0x{exception.HResult:X8}");
+        WriteCrash($"{label} hresult: 0x{exception.HResult:X8}");
         for (var inner = exception.InnerException; inner is not null; inner = inner.InnerException)
         {
-            Write($"{label} inner: {inner.GetType().Name}");
-            Write($"{label} inner hresult: 0x{inner.HResult:X8}");
+            WriteCrash($"{label} inner: {inner.GetType().Name}");
+            WriteCrash($"{label} inner hresult: 0x{inner.HResult:X8}");
         }
+    }
+}
+
+internal sealed class TimingOperation
+{
+    internal static Microsoft.UI.Dispatching.DispatcherQueue? UiDispatcherQueue { get; set; }
+    internal static bool IsUiThread => UiDispatcherQueue?.HasThreadAccess == true;
+
+    internal static Microsoft.UI.Dispatching.DispatcherQueue? GetCurrentDispatcherQueue()
+    {
+        try { return Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread(); }
+        catch { return null; }
+    }
+    private readonly string _name;
+    private readonly string? _mode;
+    private readonly long _started = Stopwatch.GetTimestamp();
+    private long _last = Stopwatch.GetTimestamp();
+
+    internal TimingOperation(string name, string? mode = null)
+    {
+        _name = name;
+        _mode = mode;
+    }
+
+    internal void Mark(string phase)
+    {
+        var now = Stopwatch.GetTimestamp();
+        var elapsed = (long)Stopwatch.GetElapsedTime(_started, now).TotalMilliseconds;
+        var step = (long)Stopwatch.GetElapsedTime(_last, now).TotalMilliseconds;
+        _last = now;
+        var mode = _mode is null ? string.Empty : $" mode={_mode}";
+        LaunchDiagnostics.Write($"event=timing op={_name} phase={phase} ms={elapsed} stepMs={step}{mode} uiThread={IsUiThread.ToString().ToLowerInvariant()}");
+    }
+}
+
+internal static class TimingFrame
+{
+    internal static void AfterNextFrame(TimingOperation operation, string phase)
+    {
+        EventHandler<object> handler = null!;
+        handler = (_, _) =>
+        {
+            Microsoft.UI.Xaml.Media.CompositionTarget.Rendering -= handler;
+            operation.Mark(phase);
+        };
+        Microsoft.UI.Xaml.Media.CompositionTarget.Rendering += handler;
     }
 }
